@@ -1,0 +1,9 @@
+# Local build output and editor files
+/rootfs/
+/out/
+*.log
+.env
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

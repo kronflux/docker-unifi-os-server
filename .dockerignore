@@ -1,0 +1,4 @@
+# Only the build scripts and the root overlay are needed in the build context.
+*
+!build/
+!root/
