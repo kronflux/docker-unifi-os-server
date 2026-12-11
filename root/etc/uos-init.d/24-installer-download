@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Removes the installer UniFi OS downloads for itself.
+#
+# When Ubiquiti has released a newer UniFi OS Server than the one running,
+# UniFi OS downloads that release's installer, about 750 MB, as fwupdate.bin:
+# in the background while it has not been set up, and at every attempt to
+# update. It then hands the file to the program that manages UniFi OS Server
+# on a host. A container has no such program. Its release changes only with
+# the image, so the file is never used and only takes up space. Release 6
+# also copies a file an earlier release downloaded into /persistent on its
+# first start.
+#
+# Runs after the state directories are linked and before UniFi OS starts.
+# A file that cannot be removed does not stop the start.
+
+set -euo pipefail
+
+# shellcheck source=root/usr/local/lib/uos/log.sh
+. /usr/local/lib/uos/log.sh
+
+readonly NAME=fwupdate.bin
+# Where the releases keep the file: UniFi OS downloads it to the first, a
+# system with extra storage would use the second, and the third is where
+# release 6 copies an earlier download.
+IFS=: read -r -a dirs <<<"${UOS_INSTALLER_DIRS:-/data/unifi-core/firmware:/srv/unifi-core/firmware:/persistent/unifi-core}"
+
+for dir in "${dirs[@]}"; do
+    [ -n "$dir" ] || continue
+    if [ -L "$dir" ]; then
+        warn "$dir is a link; it is not searched for a downloaded installer"
+        continue
+    fi
+    [ -d "$dir" ] || continue
+    path="$dir/$NAME"
+    if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+        continue
+    fi
+    if [ -L "$path" ] || [ ! -f "$path" ]; then
+        warn "$path is not a regular file; left as it is"
+        continue
+    fi
+    size="$(stat -c '%s' "$path" 2>/dev/null)" || size=0
+    if rm -f -- "$path"; then
+        log "removed $path ($((size / 1048576)) MB), an installer UniFi OS downloaded for itself; a container gets a new release with a new image"
+    else
+        warn "$path, an installer UniFi OS downloaded for itself, cannot be removed"
+    fi
+done

@@ -1,0 +1,6 @@
+# Directories inside the state directories that hold only run-time files,
+# such as listening sockets and process ids. The services create their
+# content again on every start, so nothing in them needs to be kept.
+# <path inside the container> <owner:group> <mode>
+/data/unifi-core/config/http root:root 0755
+/data/unifi/run unifi:unifi 0755

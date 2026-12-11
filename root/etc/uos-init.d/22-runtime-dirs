@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Keeps the directories that hold only run-time files inside the container.
+# Each one becomes a symbolic link to a directory below /run.
+#
+# A listening socket that lies in /config can stop accepting connections
+# while its service still runs, when /config is on a filesystem that loses
+# the file behind a path, as the user shares of Unraid do. The web interface
+# then answers every API request with 502. Runs after the state directories
+# are linked.
+
+set -euo pipefail
+
+# shellcheck source=root/usr/local/lib/uos/log.sh
+. /usr/local/lib/uos/log.sh
+
+readonly LIST="${UOS_RUNTIME_PATHS:-/usr/local/lib/uos/runtime-paths}"
+readonly BASE="${UOS_RUNTIME_DIR:-/run/uos/runtime}"
+
+is_mountpoint() {
+    awk -v point="$1" '$5 == point { found = 1 } END { exit !found }' /proc/self/mountinfo
+}
+
+mkdir -p "$BASE"
+
+while read -r path owner mode _; do
+    case "$path" in '' | '#'*) continue ;; esac
+
+    if is_mountpoint "$path"; then
+        log "$path is a mount; left as it is"
+        continue
+    fi
+
+    # The directory itself is created fresh on every start, because /run is
+    # empty then.
+    target="$BASE/$(printf '%s' "${path#/}" | tr / _)"
+    mkdir -p "$target"
+    chown "$owner" "$target"
+    chmod "$mode" "$target"
+
+    # The parent is resolved, so the link is made in the store and not through
+    # another link. Missing parents are created as the services create them,
+    # owned by root with mode 0755.
+    parent="$(dirname "$path")"
+    mkdir -p "$parent"
+    place="$(realpath "$parent")/$(basename "$path")"
+
+    if [ -L "$place" ]; then
+        if [ "$(readlink "$place")" = "$target" ]; then
+            log "$path already points to $target"
+            continue
+        fi
+        rm -f "$place"
+    elif [ -d "$place" ]; then
+        rm -rf --one-file-system "$place"
+    elif [ -e "$place" ]; then
+        die "$place is not a directory"
+    fi
+    ln -s "$target" "$place"
+    chown -h "$owner" "$place"
+    log "$path is kept in $target, inside the container"
+done <"$LIST"

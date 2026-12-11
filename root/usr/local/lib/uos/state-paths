@@ -1,0 +1,9 @@
+# Directories that hold the state of an installation.
+# <store name under /config> <path inside the container>
+data /data
+persistent /persistent
+srv /srv
+unifi /var/lib/unifi
+mongodb /var/lib/mongodb
+rabbitmq-ssl /etc/rabbitmq/ssl
+log /var/log

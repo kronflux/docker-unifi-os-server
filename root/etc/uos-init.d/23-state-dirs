@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Creates the directories inside the state directories that systemd-tmpfiles
+# would create. The lines for them are left out of the tmpfiles configuration
+# when the image is built, because systemd-tmpfiles does not follow the links
+# into /config when /config belongs to another user than root. Runs after the
+# state directories are linked.
+#
+# A directory is created only where root, or the user it is for, owns the
+# parent, and a link in its place is never followed: a service must not be
+# able to point this script at a directory of its choice.
+
+set -euo pipefail
+
+# shellcheck source=root/usr/local/lib/uos/log.sh
+. /usr/local/lib/uos/log.sh
+
+readonly LIST="${UOS_STATE_DIRS:-/usr/local/share/uos/state-dirs}"
+
+[ -f "$LIST" ] || exit 0
+
+while read -r path mode user group when _; do
+    case "$path" in '' | '#'*) continue ;; esac
+    [ "$user" != - ] || user=root
+    [ "$group" != - ] || group=root
+    uid="$(getent passwd "$user" | cut -d: -f3)" || uid=''
+    gid="$(getent group "$group" | cut -d: -f3)" || gid=''
+    if [ -z "$uid" ] || [ -z "$gid" ]; then
+        warn "$path is not created: the image has no user $user or no group $group"
+        continue
+    fi
+    if [ -L "$path" ]; then
+        warn "$path is a link; left as it is"
+        continue
+    fi
+    if [ -e "$path" ] && [ ! -d "$path" ]; then
+        warn "$path is not a directory; left as it is"
+        continue
+    fi
+    parent="$(dirname "$path")"
+    if [ ! -d "$parent" ]; then
+        warn "$path is not created: $parent does not exist"
+        continue
+    fi
+    parent_uid="$(stat -L -c '%u' "$parent")"
+    if [ "$parent_uid" != 0 ] && [ "$parent_uid" != "$uid" ]; then
+        warn "$path is left as it is: $parent belongs to another user than root or $user"
+        continue
+    fi
+    if [ ! -d "$path" ]; then
+        mkdir "$path"
+        chown -h "$uid:$gid" "$path"
+        chmod "$mode" "$path"
+        log "created $path"
+    elif [ "$when" != create ]; then
+        chown -h "$uid:$gid" "$path"
+        chmod "$mode" "$path"
+    fi
+done <"$LIST"

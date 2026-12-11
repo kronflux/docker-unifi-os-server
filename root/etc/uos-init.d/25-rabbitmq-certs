@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Creates the RabbitMQ certificates inside their store on first start.
+#
+# The vendor's start-up script deletes and recreates /etc/rabbitmq/ssl when no
+# certificate exists yet, which would replace the link into /config with a
+# plain directory and leave the certificates outside the volume. Generating
+# them here, with the vendor's own script, means that script only ever finds
+# existing certificates. The root certificate signs the certificates of adopted
+# gateways, so it has to survive a new container.
+
+set -euo pipefail
+
+# shellcheck source=root/usr/local/lib/uos/log.sh
+. /usr/local/lib/uos/log.sh
+
+readonly SSL_DIR=/etc/rabbitmq/ssl
+readonly MARKER="$SSL_DIR/01.pem"
+readonly GENERATOR=/usr/share/unifi/gen-certs.sh
+
+if [ ! -L "$SSL_DIR" ]; then
+    # A mounted volume cannot be deleted by the vendor script; nothing to do.
+    exit 0
+fi
+if [ -f "$MARKER" ]; then
+    log "the RabbitMQ certificates exist"
+    exit 0
+fi
+if [ ! -x "$GENERATOR" ]; then
+    warn "$GENERATOR is missing; the RabbitMQ certificates may not be kept in /config"
+    exit 0
+fi
+
+store="$(readlink "$SSL_DIR")"
+# The generator prints only checksums of public values; they are shown when it
+# fails, to say why.
+if ! output="$("$GENERATOR" renew 2>&1)"; then
+    printf '%s\n' "$output" >&2
+    die "generating the RabbitMQ certificates failed"
+fi
+
+# The generator has replaced the link with a directory; move its content into
+# the store and restore the link. A store without the marker file is left over
+# from a start that was interrupted before any service ran, so it is emptied
+# first, and the marker is copied last.
+if [ -d "$SSL_DIR" ] && [ ! -L "$SSL_DIR" ]; then
+    find "$store" -mindepth 1 -maxdepth 1 -exec rm -rf --one-file-system {} +
+    chown --reference="$SSL_DIR" "$store"
+    chmod --reference="$SSL_DIR" "$store"
+    find "$SSL_DIR" -mindepth 1 -maxdepth 1 ! -name "$(basename "$MARKER")" -exec cp -a -t "$store" {} +
+    cp -a "$MARKER" "$store/"
+    rm -rf --one-file-system "$SSL_DIR"
+    ln -s "$store" "$SSL_DIR"
+fi
+[ -f "$MARKER" ] || die "the RabbitMQ certificates were not created in $store"
+log "generated the RabbitMQ certificates in $store"

@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# Lets a release that keeps the Network application's data in a new place use
+# the data an earlier release left in the old one.
+#
+# Releases before 6 kept the data in /var/lib/unifi. Later ones read it from
+# /data/unifi/data and start with an empty application when it is not there.
+# For an installation that has data in the old place, the new place becomes a
+# link to the old one. Nothing is moved, so the data stays where the earlier
+# release reads it. A new installation keeps its data in the new place.
+#
+# Releases before 6 also kept application packages for Debian 11 in
+# /persistent/dpkg/bullseye. A release on a later Debian cannot install them.
+# They are removed once this release has run on the installation before;
+# until then they are kept for a return to the earlier image.
+#
+# Runs after the state directories are linked and before anything reads the
+# Network application's data.
+
+set -euo pipefail
+
+# shellcheck source=root/usr/local/lib/uos/log.sh
+. /usr/local/lib/uos/log.sh
+# shellcheck source=root/usr/local/lib/uos/network.sh
+. /usr/local/lib/uos/network.sh
+
+readonly OLD="${UOS_NETWORK_OLD_DIR:-/var/lib/unifi}"
+NEW="${UOS_NETWORK_DATA_DIR:-$(network_data_dir)}" \
+    || die "/usr/lib/unifi/data is not a link to an absolute path; the image does not say where the Network application keeps its data"
+readonly NEW
+readonly PACKAGES="${UOS_PACKAGE_CACHE:-/persistent/dpkg}"
+readonly OS_RELEASE="${UOS_OS_RELEASE:-/etc/os-release}"
+readonly BUILD_VERSION="${UOS_BUILD_VERSION:-/build_version}"
+readonly RECORDED_VERSION="${UOS_RECORDED_VERSION:-/persistent/.config/version}"
+
+# first_entry <dir>: prints one entry of the directory that is data, or
+# nothing. env-overrides is read from /var/lib/unifi by every release and is
+# not data of the application.
+first_entry() {
+    find -H "$1" -mindepth 1 -maxdepth 1 ! -name env-overrides ! -name lost+found -print -quit
+}
+
+# has_mount_at_or_below <path>: something is mounted on the path or inside it.
+has_mount_at_or_below() {
+    awk -v point="$1" '$5 == point || index($5, point "/") == 1 { found = 1 } END { exit !found }' /proc/self/mountinfo
+}
+
+# make_new_dir: creates the new place as an empty directory of the user the
+# Network application runs as.
+make_new_dir() {
+    local owner
+    owner="$(getent passwd unifi | cut -d: -f3,4)"
+    [ -n "$owner" ] || die "the image has no user named unifi"
+    mkdir -p "$(dirname "$NEW")"
+    mkdir -m 0750 "$NEW"
+    chown "$owner" "$NEW"
+}
+
+use_old_data() {
+    local old_entry new_entry
+
+    [ "$NEW" != "$OLD" ] || return 0
+
+    if [ -L "$NEW" ]; then
+        if [ "$(readlink "$NEW")" = "$OLD" ]; then
+            return 0
+        fi
+        if [ ! -d "$NEW" ]; then
+            die "$NEW is a link to $(readlink "$NEW"), which is not a directory"
+        fi
+        warn "$NEW is a link to $(readlink "$NEW"); left as it is"
+        return 0
+    fi
+    if [ -e "$NEW" ] && [ ! -d "$NEW" ]; then
+        die "$NEW is not a directory"
+    fi
+
+    old_entry=''
+    if [ -d "$OLD" ]; then
+        old_entry="$(first_entry "$OLD")"
+    fi
+    if [ -z "$old_entry" ]; then
+        # A new installation, or an earlier one that never held data.
+        [ -d "$NEW" ] || make_new_dir
+        return 0
+    fi
+
+    if [ -d "$NEW" ]; then
+        new_entry="$(find "$NEW" -mindepth 1 -maxdepth 1 -print -quit)"
+        if [ -n "$new_entry" ]; then
+            warn "$OLD and $NEW both hold data of the Network application; this release uses $NEW, and $OLD is left as it is"
+            return 0
+        fi
+        # Empty, as the image ships it. rmdir refuses anything else.
+        rmdir "$NEW" 2>/dev/null \
+            || die "$NEW cannot be replaced by a link to $OLD, where an earlier release left the Network application's data; if a volume is mounted on $NEW, mount it on $OLD instead"
+    else
+        mkdir -p "$(dirname "$NEW")"
+    fi
+    ln -s "$OLD" "$NEW"
+    chown -h --reference="$OLD" "$NEW"
+    log "$NEW is now a link to $OLD, where an earlier release left the Network application's data"
+}
+
+remove_old_packages() {
+    local codename version store
+    codename="$(sed -n 's/^VERSION_CODENAME=//p' "$OS_RELEASE" 2>/dev/null | head -n 1)"
+    if [ -z "$codename" ] || [ "$codename" = bullseye ] || [ ! -d "$PACKAGES/bullseye" ] || [ -L "$PACKAGES/bullseye" ]; then
+        return 0
+    fi
+    # UniFi OS records the release it runs when it starts. Until this release
+    # is recorded, the installation has not run on it.
+    version="$(sed -n 's/^UOS_VERSION=//p' "$BUILD_VERSION" 2>/dev/null | head -n 1)"
+    if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || ! grep -Eq "\.v?${version//./\\.}\." "$RECORDED_VERSION" 2>/dev/null; then
+        return 0
+    fi
+    # No link may lead out of the store on the way to the folder.
+    store="$(realpath "$(dirname "$PACKAGES")")"
+    if [ "$(realpath "$PACKAGES/bullseye")" != "$store/$(basename "$PACKAGES")/bullseye" ]; then
+        warn "$PACKAGES/bullseye is reached through a link; left as it is"
+        return 0
+    fi
+    if has_mount_at_or_below "$(realpath "$PACKAGES/bullseye")"; then
+        warn "$PACKAGES/bullseye holds application packages for Debian 11, which this release cannot install; it is a mount and is left as it is"
+        return 0
+    fi
+    rm -rf --one-file-system "${PACKAGES:?}/bullseye"
+    log "removed the application packages for Debian 11 in $PACKAGES/bullseye, which this release cannot install"
+}
+
+use_old_data
+remove_old_packages

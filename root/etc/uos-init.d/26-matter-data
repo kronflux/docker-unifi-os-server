@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Gives the Matter controller of the Network application its certificates.
+#
+# From version 11 on the Network application brings a Matter controller. Its
+# package copies the certificates of the device makers, and the list of
+# revoked ones, from the package into /data when it is installed. In this
+# image the package is installed when the image is built, so /data of an
+# installation never saw that step. This script repeats it at every start,
+# with the rules of the package: the certificates are always replaced by the
+# bundled ones, test certificates are removed, and the list of revoked
+# certificates is replaced only when the bundled one is newer.
+#
+# Does nothing when the image has no Matter controller. The controller sets
+# the owners itself when it starts.
+
+set -euo pipefail
+
+# shellcheck source=root/usr/local/lib/uos/log.sh
+. /usr/local/lib/uos/log.sh
+
+readonly BUNDLE="${UOS_MATTER_BUNDLE:-/usr/share/unifi-matter-controller}"
+readonly DATA="${UOS_MATTER_DATA:-/data/unifi-matter-controller}"
+readonly TRUST_STORE="$DATA/attestation/paa-trust-store"
+readonly REVOCATION="$DATA/attestation/dac-revocation"
+
+[ -d "$BUNDLE/paa-certs" ] || exit 0
+
+for dir in "$DATA" "$DATA/attestation" "$DATA/cred" "$TRUST_STORE" "$REVOCATION"; do
+    [ ! -L "$dir" ] || die "$dir is a symbolic link; it must be a directory"
+done
+mkdir -p "$TRUST_STORE" "$REVOCATION"
+if [ ! -d "$DATA/cred" ]; then
+    mkdir -m 0700 "$DATA/cred"
+fi
+
+find "$TRUST_STORE" -maxdepth 1 -type f -name 'Chip-Test-PAA-*' -delete
+copied=0
+while IFS= read -r -d '' cert; do
+    target="$TRUST_STORE/$(basename "$cert")"
+    if [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then
+        warn "$target is not a regular file; left as it is"
+        continue
+    fi
+    if ! cmp -s "$cert" "$target"; then
+        cp -pf -- "$cert" "$target"
+        copied=$((copied + 1))
+    fi
+done < <(find "$BUNDLE/paa-certs" -maxdepth 1 -type f \( -name '*.der' -o -name '*.pem' \) -print0)
+if [ "$copied" -gt 0 ]; then
+    log "copied $copied certificates of device makers to $TRUST_STORE"
+fi
+
+bundled="$BUNDLE/dac-revocation/revocation_set.json"
+current="$REVOCATION/revocation_set.json"
+if [ -f "$bundled" ] && [ ! -L "$current" ]; then
+    if [ ! -f "$current" ] || [ "$bundled" -nt "$current" ]; then
+        cp -pf -- "$bundled" "$current"
+        log "copied the list of revoked certificates to $REVOCATION"
+    fi
+fi

@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# Keeps every state directory in /config. Each one becomes a symbolic link to
+# /config/<store>, unless a volume is mounted on it, which is then used as it
+# is. Runs before anything else writes state.
+
+set -euo pipefail
+
+# shellcheck source=root/usr/local/lib/uos/log.sh
+. /usr/local/lib/uos/log.sh
+
+readonly CONFIG="${UOS_CONFIG_DIR:-/config}"
+readonly LIST="${UOS_STATE_PATHS:-/usr/local/lib/uos/state-paths}"
+readonly PRISTINE="${UOS_PRISTINE:-/usr/local/share/uos/pristine}"
+# One file per state path that this container has linked. It lives in the
+# container's own layer, so it is gone in a new container and still there
+# after a restart.
+readonly LINKED="${UOS_LINKED:-/usr/local/share/uos/linked}"
+
+is_mountpoint() {
+    awk -v point="$1" '$5 == point { found = 1 } END { exit !found }' /proc/self/mountinfo
+}
+
+# has_mount_below <path>: something is mounted on a directory inside the path.
+has_mount_below() {
+    awk -v prefix="$1/" 'index($5, prefix) == 1 { found = 1 } END { exit !found }' /proc/self/mountinfo
+}
+
+# is_empty_dir <dir>: nothing is in it. The lost+found of a freshly formatted
+# volume does not count.
+is_empty_dir() {
+    [ -z "$(find "$1" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit 2>/dev/null)" ]
+}
+
+# add_missing_dirs <store name> <store>: creates the directories the image
+# ships for this path that the store does not have yet, with the shipped owner
+# and mode. A newer release may add one; nothing that exists is touched.
+add_missing_dirs() {
+    local source="$PRISTINE/$1" store="$2" relative parent
+    [ -d "$source" ] || return 0
+    while IFS= read -r relative; do
+        [ -n "$relative" ] || continue
+        if [ -e "$store/$relative" ] || [ -L "$store/$relative" ]; then
+            continue
+        fi
+        parent="$(dirname "$store/$relative")"
+        if [ ! -d "$parent" ] || [ "$(realpath "$parent")" != "$parent" ]; then
+            continue
+        fi
+        mkdir "$store/$relative"
+        chown --reference="$source/$relative" "$store/$relative"
+        chmod --reference="$source/$relative" "$store/$relative"
+        log "added the directory $relative, which this release ships, to $store"
+    done < <(cd "$source" && find . -mindepth 1 -type d -printf '%P\n' | LC_ALL=C sort)
+}
+
+# seed <store name> <directory>: fills an existing empty directory with what
+# the image ships for it, and gives the directory itself the shipped owner and
+# mode. Nothing is done for a path the image does not ship.
+seed() {
+    local source="$PRISTINE/$1"
+    if [ -d "$source" ]; then
+        chown --reference="$source" "$2"
+        chmod --reference="$source" "$2"
+        cp -a "$source/." "$2/"
+    fi
+}
+
+stores=()
+paths=()
+while read -r store path _; do
+    case "$store" in '' | '#'*) continue ;; esac
+    stores+=("$store")
+    paths+=("$path")
+done <"$LIST"
+
+# First pass: refuse anything unsafe before a single change is made.
+declare -A seen=()
+for i in "${!stores[@]}"; do
+    store="$CONFIG/${stores[i]}"
+    path="${paths[i]}"
+    if is_mountpoint "$path"; then
+        id="$(stat -c '%d:%i' "$path")"
+        if [ -n "${seen[$id]:-}" ]; then
+            die "$path and ${seen[$id]} are the same directory; mount a different folder on each"
+        fi
+        seen[$id]="$path"
+        continue
+    fi
+    if has_mount_below "$path"; then
+        die "a volume is mounted inside $path; mount it on $path itself, or on a path outside it"
+    fi
+    if [ -L "$store" ]; then
+        die "$store is a symbolic link; it must be a real directory inside /config"
+    fi
+    if [ -e "$store" ] && [ ! -d "$store" ]; then
+        die "$store is not a directory"
+    fi
+    if [ -d "$store" ] && [ "$(realpath "$store")" != "$store" ]; then
+        die "$store does not resolve to a directory inside /config"
+    fi
+done
+
+# The services run as their own users and must be able to pass through /config
+# to reach their stores. Passing through needs the search bit only; the folder
+# is not made listable.
+if [ "$(($(stat -c '0%a' "$CONFIG") & 0001))" -ne 1 ]; then
+    chmod o+x "$CONFIG"
+    log "made $CONFIG searchable for the service users (mode $(stat -c '%a' "$CONFIG"))"
+fi
+
+# Second pass: mounts are used as they are, everything else is linked.
+for i in "${!stores[@]}"; do
+    name="${stores[i]}"
+    store="$CONFIG/$name"
+    path="${paths[i]}"
+
+    if is_mountpoint "$path"; then
+        if is_empty_dir "$path"; then
+            seed "$name" "$path"
+            log "$path is an empty mount; filled it with the image's content"
+        else
+            log "$path is a mount with content; left as it is"
+        fi
+        continue
+    fi
+
+    if [ -L "$path" ] && [ "$(readlink "$path")" = "$store" ] && [ -d "$store" ]; then
+        log "$path already points to $store"
+        continue
+    fi
+
+    # A leftover from a first start that was interrupted.
+    if [ -e "$store.partial" ] || [ -L "$store.partial" ]; then
+        rm -rf "$store.partial"
+        log "removed the unfinished copy $store.partial"
+    fi
+
+    if [ -d "$store" ]; then
+        add_missing_dirs "$name" "$store"
+        log "$path uses the existing $store"
+    else
+        mkdir -m 0755 "$store.partial"
+        seed "$name" "$store.partial"
+        sync -f "$store.partial" 2>/dev/null || sync
+        mv -T "$store.partial" "$store"
+        log "created $store from the image's content of $path"
+    fi
+
+    if [ -L "$path" ]; then
+        rm -f "$path"
+    elif [ -e "$path" ] && [ -e "$LINKED/$name" ]; then
+        # This container had linked the path, and now a directory is there:
+        # something replaced the link while the container ran. Its content is
+        # state that never reached /config, so it is kept, not deleted.
+        kept="$store.replaced-$(date -u +%Y%m%dT%H%M%SZ)"
+        mv -T "$path" "$kept"
+        warn "$path was replaced by a directory while the container ran; its content is kept in $kept"
+    elif [ -e "$path" ]; then
+        # A new container: the directory is what the image ships.
+        rm -rf --one-file-system "$path"
+    fi
+    mkdir -p "$(dirname "$path")" "$LINKED"
+    ln -s "$store" "$path"
+    : >"$LINKED/$name"
+done
