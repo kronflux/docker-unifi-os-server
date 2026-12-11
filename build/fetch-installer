@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Downloads the UniFi OS Server installer and verifies its SHA-256.
+#
+# Usage: fetch-installer <output-dir>
+#
+# The release is chosen from the environment:
+#   UOS_VERSION, UOS_URL and UOS_SHA256 all set   use exactly these values
+#   only UOS_VERSION set                          look that version up in the firmware API
+#   none set                                      use the latest release from the firmware API
+#
+# Writes <output-dir>/installer.bin and <output-dir>/release.env. Exit 2 means
+# the release values were rejected, exit 4 means the checksum did not match.
+
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+resolve="${RESOLVE_RELEASE:-$here/resolve-release}"
+
+[ "$#" -eq 1 ] || {
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' >&2
+    exit 1
+}
+out_dir="$1"
+
+version="${UOS_VERSION:-}"
+url="${UOS_URL:-}"
+sha256="${UOS_SHA256:-}"
+
+if [ -n "$url" ] || [ -n "$sha256" ]; then
+    if [ -z "$url" ] || [ -z "$sha256" ] || [ -z "$version" ]; then
+        printf 'fetch-installer: UOS_VERSION, UOS_URL and UOS_SHA256 must be given together\n' >&2
+        exit 2
+    fi
+    release="$("$resolve" --check "$version" "$url" "$sha256")"
+elif [ -n "$version" ]; then
+    release="$("$resolve" --version "$version")"
+else
+    release="$("$resolve" --latest)"
+fi
+
+# resolve-release has validated every value, so the lines are plain KEY=value.
+version=''
+url=''
+sha256=''
+while IFS='=' read -r key value; do
+    value="${value%$'\r'}"
+    case "$key" in
+        UOS_VERSION) version="$value" ;;
+        UOS_URL) url="$value" ;;
+        UOS_SHA256) sha256="$value" ;;
+    esac
+done <<<"$release"
+
+mkdir -p "$out_dir"
+printf '%s\n' "$release" >"$out_dir/release.env"
+
+printf 'fetch-installer: downloading UniFi OS Server %s\n' "$version"
+printf 'fetch-installer: %s\n' "$url"
+curl --proto '=https' --tlsv1.2 --fail --silent --show-error \
+    --retry 5 --retry-delay 10 --output "$out_dir/installer.bin" "$url"
+
+actual="$(sha256sum <"$out_dir/installer.bin" | cut -d' ' -f1)"
+if [ "$actual" != "$sha256" ]; then
+    rm -f "$out_dir/installer.bin"
+    printf 'fetch-installer: SHA-256 mismatch\n  expected: %s\n  actual:   %s\n' "$sha256" "$actual" >&2
+    exit 4
+fi
+printf 'fetch-installer: SHA-256 verified: %s\n' "$actual"

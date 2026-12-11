@@ -1,0 +1,45 @@
+{
+  "_embedded": {
+    "firmware": [
+      {
+        "channel": "release",
+        "created": "2026-09-10T13:48:20Z",
+        "file_size": 785796978,
+        "id": "b34f21ed-0e59-486a-a7a3-5b357829b75a",
+        "md5": "ec6f80e54fe6fd80e681e59d1e3d6e37",
+        "sha256_checksum": "f6111e9396a42c74016f5dde9b01fbef486a6fe69efe137935e6e38b7c22f94d",
+        "platform": "linux-x64",
+        "product": "unifi-os-server",
+        "updated": "2026-09-10T13:48:20Z",
+        "version": "v5.1.42$(id)",
+        "version_major": 5,
+        "version_minor": 1,
+        "version_patch": 42,
+        "probability_computed": 0,
+        "_links": {
+          "self": {
+            "href": "https://fw-update.ui.com/api/firmware/b34f21ed-0e59-486a-a7a3-5b357829b75a"
+          },
+          "upload": [
+            {
+              "name": "data",
+              "href": "https://fw-update.ui.com/api/firmware/b34f21ed-0e59-486a-a7a3-5b357829b75a/data"
+            },
+            {
+              "name": "changelog",
+              "href": "https://fw-update.ui.com/api/firmware/b34f21ed-0e59-486a-a7a3-5b357829b75a/changelog"
+            }
+          ],
+          "data": {
+            "href": "https://fw-download.ubnt.com/data/unifi-os-server/5172-linux-x64-5.1.42-12e9e3cf-8f8b-4e54-928c-76b80a10c8a4.42-x64"
+          }
+        }
+      }
+    ]
+  },
+  "_links": {
+    "self": {
+      "href": "https://fw-update.ui.com/api/firmware-latest"
+    }
+  }
+}

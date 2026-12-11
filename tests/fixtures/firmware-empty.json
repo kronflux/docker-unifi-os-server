@@ -1,0 +1,10 @@
+{
+  "_embedded": {
+    "firmware": []
+  },
+  "_links": {
+    "self": {
+      "href": "https://fw-update.ui.com/api/firmware-latest"
+    }
+  }
+}

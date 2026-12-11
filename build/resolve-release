@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# Resolves a UniFi OS Server release for linux-x64 from Ubiquiti's firmware API
+# and prints its version, download URL and SHA-256.
+#
+# Usage:
+#   resolve-release (--latest | --version X.Y.Z | --previous-to X.Y.Z | --json FILE | --check VERSION URL SHA256)
+#                   [--get KEY | --github-output | --build-args]
+#
+# Every value is validated before it is printed, so callers may pass the output
+# to a shell, a build argument or a workflow output. Exit 2 means the response
+# or the given values were rejected; exit 1 means a usage or transport error.
+
+set -euo pipefail
+
+readonly API_BASE='https://fw-update.ui.com/api'
+readonly API_FILTER='filter=eq~~product~~unifi-os-server&filter=eq~~platform~~linux-x64&filter=eq~~channel~~release'
+readonly RE_VERSION='^[0-9]+\.[0-9]+\.[0-9]+$'
+readonly RE_SHA256='^[0-9a-f]{64}$'
+readonly RE_URL='^https://fw-download\.ubnt\.com/data/unifi-os-server/[A-Za-z0-9._-]+$'
+readonly RE_CHANGELOG='^https://fw-update\.ui\.com/api/firmware/[0-9a-f-]+/changelog$'
+
+usage() {
+    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' >&2
+    exit 1
+}
+
+reject() {
+    printf 'resolve-release: %s\n' "$1" >&2
+    exit 2
+}
+
+die() {
+    printf 'resolve-release: %s\n' "$1" >&2
+    exit 1
+}
+
+fetch() {
+    curl --proto '=https' --tlsv1.2 --fail --silent --show-error \
+        --retry 5 --retry-delay 5 --max-time 60 "$1" \
+        || die "request to the firmware API failed"
+}
+
+# Reads one field of the single firmware entry. Prints nothing when the field
+# is absent or is not a string.
+field() {
+    jq -r --arg path "$2" '
+        ._embedded.firmware[0] | getpath($path | split(".")) | if type == "string" then . else "" end
+    ' <<<"$1" | tr -d '\r'
+}
+
+source_mode=''
+source_arg=''
+output_mode='env'
+output_key=''
+check_version=''
+check_url=''
+check_sha256=''
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --latest)
+            source_mode='latest'
+            shift
+            ;;
+        --version | --previous-to | --json)
+            [ "$#" -ge 2 ] || usage
+            source_mode="${1#--}"
+            source_arg="$2"
+            shift 2
+            ;;
+        --check)
+            [ "$#" -ge 4 ] || usage
+            source_mode='check'
+            check_version="$2"
+            check_url="$3"
+            check_sha256="$4"
+            shift 4
+            ;;
+        --get)
+            [ "$#" -ge 2 ] || usage
+            output_mode='get'
+            output_key="$2"
+            shift 2
+            ;;
+        --github-output | --build-args)
+            output_mode="${1#--}"
+            shift
+            ;;
+        *)
+            usage
+            ;;
+    esac
+done
+
+[ -n "$source_mode" ] || usage
+
+version=''
+url=''
+sha256=''
+changelog=''
+
+if [ "$source_mode" = 'check' ]; then
+    version="${check_version#v}"
+    url="$check_url"
+    sha256="$check_sha256"
+else
+    case "$source_mode" in
+        latest)
+            response="$(fetch "${API_BASE}/firmware-latest?${API_FILTER}")"
+            ;;
+        version)
+            [[ "$source_arg" =~ $RE_VERSION ]] || reject "version '${source_arg//[^A-Za-z0-9._-]/?}' is not X.Y.Z"
+            response="$(fetch "${API_BASE}/firmware?${API_FILTER}&filter=eq~~version~~v${source_arg}")"
+            ;;
+        previous-to)
+            [[ "$source_arg" =~ $RE_VERSION ]] || reject "version '${source_arg//[^A-Za-z0-9._-]/?}' is not X.Y.Z"
+            listing="$(fetch "${API_BASE}/firmware?${API_FILTER}&sort=-version&limit=50")"
+            # Keep only the newest entry that is older than the given version.
+            response="$(jq -c --arg v "$source_arg" '
+                def parts: ltrimstr("v") | split(".") | map(tonumber? // -1);
+                ($v | parts) as $want
+                | ._embedded.firmware |= ([ .[]? | select((.version | type) == "string")
+                    | select((.version | parts) < $want) ] | sort_by(.version | parts) | .[-1:])
+            ' <<<"$listing" 2>/dev/null)" || reject "the firmware listing is not valid JSON"
+            ;;
+        json)
+            [ -r "$source_arg" ] || die "cannot read ${source_arg}"
+            response="$(cat -- "$source_arg")"
+            ;;
+    esac
+
+    count="$(jq -r '
+        if (._embedded.firmware | type) == "array" then ._embedded.firmware | length else "invalid" end
+    ' <<<"$response" 2>/dev/null | tr -d '\r')" || reject "the response is not valid JSON"
+    [ -n "$count" ] || reject "the response is not valid JSON"
+    [ "$count" != 'invalid' ] || reject "the response has no firmware list"
+    [ "$count" = '1' ] || reject "expected exactly one firmware entry, found ${count}"
+
+    [ "$(field "$response" product)" = 'unifi-os-server' ] || reject "the entry is not for product unifi-os-server"
+    [ "$(field "$response" platform)" = 'linux-x64' ] || reject "the entry is not for platform linux-x64"
+    [ "$(field "$response" channel)" = 'release' ] || reject "the entry is not in channel release"
+
+    version="$(field "$response" version)"
+    version="${version#v}"
+    sha256="$(field "$response" sha256_checksum)"
+    url="$(field "$response" _links.data.href)"
+    changelog="$(jq -r '
+        [ ._embedded.firmware[0]._links.upload[]? | select(.name == "changelog") | .href
+          | select(type == "string") ] | first // ""
+    ' <<<"$response" | tr -d '\r')"
+fi
+
+[[ "$version" =~ $RE_VERSION ]] || reject "the version is not X.Y.Z"
+[[ "$sha256" =~ $RE_SHA256 ]] || reject "the SHA-256 checksum is not 64 lowercase hex digits"
+[[ "$url" =~ $RE_URL ]] || reject "the download URL is not on fw-download.ubnt.com under /data/unifi-os-server/"
+if [ "$source_mode" = 'version' ] && [ "$version" != "$source_arg" ]; then
+    reject "asked for ${source_arg} but the API returned ${version}"
+fi
+# The changelog link is informational; an unexpected one is dropped, not fatal.
+[[ "$changelog" =~ $RE_CHANGELOG ]] || changelog=''
+
+case "$output_mode" in
+    env)
+        printf 'UOS_VERSION=%s\nUOS_URL=%s\nUOS_SHA256=%s\nUOS_CHANGELOG=%s\n' \
+            "$version" "$url" "$sha256" "$changelog"
+        ;;
+    get)
+        case "$output_key" in
+            UOS_VERSION) printf '%s\n' "$version" ;;
+            UOS_URL) printf '%s\n' "$url" ;;
+            UOS_SHA256) printf '%s\n' "$sha256" ;;
+            UOS_CHANGELOG) printf '%s\n' "$changelog" ;;
+            *) die "unknown key ${output_key//[^A-Za-z0-9_]/?}" ;;
+        esac
+        ;;
+    github-output)
+        printf 'version=%s\nurl=%s\nsha256=%s\nchangelog=%s\n' \
+            "$version" "$url" "$sha256" "$changelog" >>"${GITHUB_OUTPUT:-/dev/stdout}"
+        ;;
+    build-args)
+        printf -- '--build-arg UOS_VERSION=%s --build-arg UOS_URL=%s --build-arg UOS_SHA256=%s\n' \
+            "$version" "$url" "$sha256"
+        ;;
+esac

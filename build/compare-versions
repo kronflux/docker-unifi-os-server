@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Compares two release versions.
+#
+# Usage: compare-versions <a> <b>
+#
+# Prints "newer", "equal" or "older" for a against b, comparing major, minor
+# and patch as numbers. An empty b means nothing is published yet, so a is
+# newer. Exit 2 when a value is not X.Y.Z.
+
+set -euo pipefail
+
+if [ "$#" -ne 2 ]; then
+    sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2
+    exit 2
+fi
+
+readonly RE='^([0-9]+)\.([0-9]+)\.([0-9]+)$'
+
+[[ "$1" =~ $RE ]] || {
+    echo "compare-versions: '${1//[^A-Za-z0-9._-]/?}' is not X.Y.Z" >&2
+    exit 2
+}
+a=("${BASH_REMATCH[@]:1}")
+
+if [ -z "$2" ]; then
+    echo newer
+    exit 0
+fi
+[[ "$2" =~ $RE ]] || {
+    echo "compare-versions: '${2//[^A-Za-z0-9._-]/?}' is not X.Y.Z" >&2
+    exit 2
+}
+b=("${BASH_REMATCH[@]:1}")
+
+for i in 0 1 2; do
+    if [ "$((10#${a[i]}))" -gt "$((10#${b[i]}))" ]; then
+        echo newer
+        exit 0
+    fi
+    if [ "$((10#${a[i]}))" -lt "$((10#${b[i]}))" ]; then
+        echo older
+        exit 0
+    fi
+done
+echo equal
