@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Selects the database of the Network application: the bundled one, or an
+# external PostgreSQL when POSTGRES_HOST is set. The settings are written
+# below /run on every start, so removing POSTGRES_HOST brings the bundled
+# database back. Versions of the Network application before 11 keep their data
+# in the bundled MongoDB and take no such setting.
+
+set -euo pipefail
+
+lib="${UOS_LIB_DIR:-/usr/local/lib/uos}"
+# shellcheck source=root/usr/local/lib/uos/log.sh
+. "$lib/log.sh"
+# shellcheck source=root/usr/local/lib/uos/properties.sh
+. "$lib/properties.sh"
+# shellcheck source=root/usr/local/lib/uos/postgres.sh
+. "$lib/postgres.sh"
+# shellcheck source=root/usr/local/lib/uos/network.sh
+. "$lib/network.sh"
+
+run_dir="${UOS_RUN_DIR:-/run/uos}"
+systemd_dir="${UOS_SYSTEMD_RUN_DIR:-/run/systemd/system}"
+# The variables the Network application reads, with the password. Root alone
+# can read the file, and it lies in memory, not in /config.
+readonly ENV_FILE="$run_dir/external-postgresql.env"
+# Host and port, for the health check.
+readonly FLAG="$run_dir/external-postgresql"
+# Makes the unit of the Network application read the environment file.
+readonly DROP_IN="$systemd_dir/unifi.service.d/10-uos-external-postgresql.conf"
+
+rm -f -- "$ENV_FILE" "$FLAG" "$DROP_IN"
+
+if [ -z "${POSTGRES_HOST:-}" ]; then
+    if network_uses_mongodb_unit; then
+        log "using the bundled MongoDB"
+    else
+        log "the Network application keeps its data in the bundled PostgreSQL"
+    fi
+    exit 0
+fi
+
+if network_uses_mongodb_unit; then
+    warn "POSTGRES_HOST is ignored: the Network application in this image keeps its data in the bundled MongoDB; version 11 and later use PostgreSQL"
+    exit 0
+fi
+
+port="${POSTGRES_PORT:-5432}"
+database="${POSTGRES_DBNAME:-unifi-network}"
+
+mkdir -p "$run_dir" "$(dirname "$DROP_IN")"
+postgres_write_env "$ENV_FILE" || die "the settings of the external PostgreSQL cannot be written; check POSTGRES_USER and the password"
+printf '[Service]\nEnvironmentFile=%s\n' "$ENV_FILE" >"$DROP_IN"
+printf '%s %s\n' "$POSTGRES_HOST" "$port" >"$FLAG"
+
+log "using the external PostgreSQL at $POSTGRES_HOST:$port, database $database, as $POSTGRES_USER"
+log "data in the bundled PostgreSQL is not copied to it"
