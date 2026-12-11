@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Container health check: every core unit is active, an external PostgreSQL
+# accepts connections and the UniFi OS API answers. Prints the first thing
+# that is wrong.
+
+set -uo pipefail
+
+readonly CORE_UNITS=/usr/local/lib/uos/core-units
+readonly API_URL=https://localhost/api/system
+# Written by 60-postgresql at every start with an external PostgreSQL: its
+# host and port.
+readonly EXTERNAL_POSTGRESQL=/run/uos/external-postgresql
+
+# shellcheck source=root/usr/local/lib/uos/network.sh
+. /usr/local/lib/uos/network.sh
+
+while read -r unit; do
+    case "$unit" in '' | '#'*) continue ;; esac
+    # The bundled MongoDB does not run when the Network application does not
+    # use it.
+    if [ "$unit" = unifi-mongodb.service ] && ! network_uses_mongodb_unit; then
+        continue
+    fi
+    if ! systemctl is-active --quiet "$unit"; then
+        echo "$unit is $(systemctl is-active "$unit" 2>/dev/null || true)"
+        exit 1
+    fi
+done <"$CORE_UNITS"
+
+# The Network application stays active while its database is away, so the
+# server is asked directly, for at most 3 seconds. The API request then gets
+# less time, so that both stay within the 10 seconds Docker allows the check.
+api_wait=8
+if [ -r "$EXTERNAL_POSTGRESQL" ]; then
+    api_wait=5
+    read -r pg_host pg_port <"$EXTERNAL_POSTGRESQL" || true
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    if ! timeout 3 bash -c ': </dev/tcp/"$1"/"$2"' probe "${pg_host:-}" "${pg_port:-}" 2>/dev/null; then
+        echo "the external PostgreSQL at ${pg_host:-}:${pg_port:-} does not answer"
+        exit 1
+    fi
+fi
+
+code="$(curl -ksS -m "$api_wait" -o /dev/null -w '%{http_code}' "$API_URL" 2>/dev/null || true)"
+if [ "$code" != '200' ]; then
+    echo "the UniFi OS API answered ${code:-nothing}"
+    exit 1
+fi
+echo 'healthy'

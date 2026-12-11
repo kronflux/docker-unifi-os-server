@@ -1,0 +1,16 @@
+# Units that must be active for UniFi OS Server to be usable. One per line.
+# ucs-agent.service is left out: it ends by itself about 20 minutes after
+# start while the web interface and the API keep working.
+# unifi-mongodb.service is the Network application's database. Releases
+# before 6 have it as another name of mongodb.service. The health check
+# leaves it out from version 11 of the Network application on, which keeps
+# its data in PostgreSQL.
+nginx.service
+postgresql@14-main.service
+rabbitmq-server.service
+ulp-go.service
+unifi-core.service
+unifi-directory.service
+unifi-mongodb.service
+unifi.service
+uos-agent.service
