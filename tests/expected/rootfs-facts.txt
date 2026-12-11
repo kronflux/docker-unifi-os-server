@@ -1,0 +1,85 @@
+apt.periodic: APT::Periodic::CleanInterval "7"; APT::Periodic::Download-Upgradeable-Packages "1"; APT::Periodic::Enable "1"; APT::Periodic::Verbose "0";
+file./etc/default/mongodb: present 0:0 644
+file./etc/default/unifi.settings: UNIFI_CORE_ENABLED=true UNIFI_DATA_DIR=${UNIFI_PERSISTENT_DIR}/data UNIFI_LOG_DIR=${UNIFI_PERSISTENT_DIR}/logs UNIFI_MONGODB_CACHE_LIMIT=256M UNIFI_MONGODB_DATA_DIR=/data/unifi/data/db UNIFI_MONGODB_LOG_DIR=/data/unifi/logs UNIFI_MONGODB_RUN_DIR=/data/unifi/run UNIFI_MONGODB_SERVICE_ENABLED=true UNIFI_MQ_CERTIFICATES_DIR="/etc/rabbitmq/ssl" UNIFI_MQ_ENABLED=true UNIFI_PERSISTENT_DIR=/data/unifi UNIFI_RUN_DIR=${UNIFI_PERSISTENT_DIR}/run UNIFI_SSL_KEYSTORE=/etc/ssl/private/unifi.keystore.jks
+file./etc/default/unifi: present 0:0 644
+file./etc/mongodb.conf.settings: bind_ip=127.0.0.1 dbpath=/var/lib/mongodb journal=true logappend=true logpath=/var/log/mongodb/mongodb.log
+file./etc/mongodb.conf: present 0:0 644
+file./var/lib/unifi/env-overrides: absent
+file./var/lib/unifi/system.properties: absent
+identity./data/uos_uuid: absent
+identity./usr/lib/app_model: absent
+identity./usr/lib/platform: absent
+identity./usr/lib/product_name: absent
+identity./usr/lib/version: absent
+identity.machine-id: empty
+identity.private-keys: 
+link./usr/lib/unifi/data: /data/unifi/data
+os.merged-usr: yes
+os.release: debian 13
+path./config: directory 0:0 755 entries=0 listing=e3b0c44298fc1c14
+path./data.children: unifi(0:0)
+path./data: directory 0:0 755 entries=4 listing=90ba60cfaa295a09
+path./etc/rabbitmq/ssl: absent
+path./persistent: absent
+path./srv: directory 0:0 755 entries=0 listing=e3b0c44298fc1c14
+path./var/lib/mongodb: directory 110:116 755 entries=0 listing=e3b0c44298fc1c14
+path./var/lib/postgresql: directory 100:104 755 entries=0 listing=e3b0c44298fc1c14
+path./var/lib/unifi: absent
+path./var/lib/uosserver: absent
+path./var/log.children: apt(0:0,755) journal(0:109,2755) mongodb(110:116,755) nginx(0:0,755) postgresql(100:104,2775) private(0:0,700) rabbitmq(130:4,755)
+path./var/log: directory 0:0 755 entries=19 listing=ac69c174747e35f2
+path./var/opt/unifi: absent
+systemd.default-target: /usr/lib/systemd/system/sysready.target
+systemd.enabled.basic.target.wants: 
+systemd.enabled.multi-user.target.wants: ca-certificates-java.service cron.service epmd.service fluent-bit-audit.service networkd-dispatcher.service nginx.service postgresql.service rabbitmq-server.service remote-fs.target smartmontools.service snmpd.service ubnt-dpkg-restore.service ucs-agent.service ulp-go.service unifi-audit-protect.service unifi-core.service unifi-directory.service unifi-identity-update.service unifi-matter-controller.service unifi.service uos-agent.service uos-discovery-client.service
+systemd.enabled.sockets.target.wants: audit-shipper.socket epmd.socket
+systemd.enabled.sysinit.target.wants: systemd-pstore.service
+systemd.enabled.sysready.target.wants: 
+systemd.enabled.timers.target.wants: apt-daily-upgrade.timer apt-daily.timer dpkg-db-backup.timer fstrim.timer logrotate.timer unifi-audit-cleanup.timer
+systemd.masked: cryptdisks-early.service cryptdisks.service hwclock.service mongodb.service sudo.service x11-common.service
+systemd.units.database-or-update: apt-daily-upgrade.service apt-daily-upgrade.timer dpkg-db-backup.service dpkg-db-backup.timer mongodb.service postgresql-cluster-14-main-upgrade.service postgresql-cluster@.service postgresql.service postgresql@.service system-update-cleanup.service systemd-journal-catalog-update.service systemd-pcrlock-firmware-code.service systemd-pcrlock-firmware-config.service systemd-update-done.service ubnt-dpkg-daemon.service ubnt-dpkg-restore.service unifi-identity-update.service unifi-mongodb.service
+time./etc/localtime: /usr/share/zoneinfo/Etc/UTC
+time./etc/timezone: absent
+time.zoneinfo-utc: present
+tool.awk: present
+tool.curl: present
+tool.flock: present
+tool.getcap: present
+tool.ip: present
+tool.jq: present
+tool.openssl: present
+tool.python3: present
+tool.sed: present
+tool.ss: present
+tool.wget: absent
+unit.ca-certificates-java.service: Type=oneshot
+unit.cron.service: EnvironmentFile=-/etc/default/cron
+unit.epmd.service: Group=epmd;Type=simple;User=epmd
+unit.fluent-bit-audit.service: Group=audit;PrivateTmp=no;PrivateTmp=yes;ProtectHome=no;ProtectHome=yes;ProtectSystem=off;ProtectSystem=strict;ReadWritePaths=;ReadWritePaths=/var/lib/fluent-bit-audit;Type=simple;User=audit-shipper
+unit.networkd-dispatcher.service: EnvironmentFile=-/etc/default/%p;Type=notify
+unit.nginx.service: EnvironmentFile=-/etc/default/nginx;Type=forking
+unit.postgresql.service: Type=oneshot
+unit.rabbitmq-server.service: Group=rabbitmq;Type=notify;User=rabbitmq
+unit.smartmontools.service: EnvironmentFile=-/etc/default/smartmontools;Type=notify
+unit.snmpd.service: RuntimeDirectory=agentx;Type=notify
+unit.ubnt-dpkg-restore.service: Type=oneshot
+unit.ucs-agent.service: 
+unit.ulp-go.service: 
+unit.unifi-audit-protect.service: ProtectSystem=strict;ReadWritePaths=/data/audit;Type=oneshot
+unit.unifi-core.service: EnvironmentFile=-/etc/default/unifi-core;EnvironmentFile=-/etc/default/unifi-core_advanced;RuntimeDirectory=unifi-core;Type=notify;User=root;User=unifi-core
+unit.unifi-directory.service: 
+unit.unifi-identity-update.service: 
+unit.unifi-matter-controller.service: Type=simple;User=unifi
+unit.unifi.service: EnvironmentFile=-/etc/default/unifi;EnvironmentFile=-/var/lib/unifi/env-overrides;RuntimeDirectory=unifi;Type=notify;User=unifi
+unit.uos-agent.service: Type=notify;User=root
+unit.uos-discovery-client.service: Type=simple;User=root
+user.mongodb: 110:116
+user.nginx: 125:132
+user.postgres: 100:104
+user.rabbitmq: 130:137
+user.unifi-core: 998:998
+user.unifi: 997:997
+vendor-entrypoint.sha256: e2f524524dce5d1b48c491a1d6ff77c2a72fec386f0a5012bd30c83821460637
+vendor-entrypoint.variables: $APP_MODEL $APP_VERSION $FIRMWARE_PLATFORM $PRODUCT_NAME $UOS_UUID
+vendor.mounts: {"NETWORK":{"etc_rabbitmq_ssl":"/etc/rabbitmq/ssl","var_lib_mongodb":"/var/lib/mongodb","var_lib_unifi":"/var/lib/unifi"}}
+vendor.portmap: {"IDENTITY_HUB":{"0.0.0.0:9543":"9543"},"NETWORK":{"0.0.0.0:28082":"28082","0.0.0.0:3478":"3478/udp","0.0.0.0:5514":"5514/udp","0.0.0.0:5671":"5671","0.0.0.0:6789":"6789","0.0.0.0:8080":"8080","0.0.0.0:8444":"8444","0.0.0.0:8880":"8880","0.0.0.0:8881":"8881","0.0.0.0:8882":"8882"},"UCORE":{"127.0.0.1:11084":"11084"},"UOS":{"0.0.0.0:10003":"10003/udp"}}

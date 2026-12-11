@@ -1,0 +1,17 @@
+# Paths this image adds to, or deliberately changes in, the vendor root
+# filesystem. One path per line; a directory covers everything below it.
+build_version
+config
+etc/machine-id
+etc/ssl/certs/ssl-cert-snakeoil.pem
+etc/ssl/private/ssl-cert-snakeoil.key
+etc/systemd/journald.conf.d
+etc/systemd/system-generators
+etc/systemd/system/nginx.service.d
+etc/tmpfiles.d
+etc/uos-init.d
+usr/local/bin/uos-entrypoint
+usr/local/bin/uos-healthcheck
+usr/local/lib/uos
+usr/local/share/uos
+var/lib/dbus/machine-id
