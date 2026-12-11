@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# Unpacks the linux/amd64 image of an OCI layout directory into a root
+# filesystem with umoci, after checking that the layout is one this build
+# understands.
+#
+# Usage: unpack-oci <oci-layout-dir> <rootfs-dir> [<config-json-out>]
+#
+# The layout's index.json is rewritten to hold the one selected manifest under
+# the reference name "uos", with Docker media types replaced by their OCI
+# equivalents, because umoci accepts OCI media types only. Exit 3 names the
+# reason a layout was refused.
+
+set -euo pipefail
+
+readonly REF_NAME='uos'
+readonly OCI_INDEX='application/vnd.oci.image.index.v1+json'
+readonly OCI_MANIFEST='application/vnd.oci.image.manifest.v1+json'
+readonly DOCKER_MANIFEST='application/vnd.docker.distribution.manifest.v2+json'
+readonly OCI_CONFIG='application/vnd.oci.image.config.v1+json'
+readonly DOCKER_CONFIG='application/vnd.docker.container.image.v1+json'
+
+fail() {
+    printf 'unpack-oci: %s\n' "$1" >&2
+    exit 3
+}
+
+# jq on Windows prints CRLF; the strip is a no-op elsewhere.
+jqr() {
+    jq "$@" | tr -d '\r'
+}
+
+# Prints the path of a blob, refusing digests that are not plain sha256.
+blob_path() {
+    [[ "$1" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "digest '${1//[^A-Za-z0-9:._-]/?}' is not a sha256 digest"
+    printf '%s/blobs/sha256/%s' "$layout" "${1#sha256:}"
+}
+
+# Checks that a blob exists and that its content matches its digest.
+verify_blob() {
+    local path actual
+    path="$(blob_path "$1")"
+    [ -f "$path" ] || fail "blob $1 is missing"
+    actual="$(sha256sum <"$path" | cut -d' ' -f1)"
+    [ "sha256:$actual" = "$1" ] || fail "blob $1 does not match its digest"
+}
+
+# Prints the command that turns a layer of the given media type into a tar
+# stream, or fails for a type this build does not handle.
+layer_decompressor() {
+    case "$1" in
+        application/vnd.oci.image.layer.v1.tar | application/vnd.docker.image.rootfs.diff.tar)
+            printf 'cat'
+            ;;
+        application/vnd.oci.image.layer.v1.tar+gzip | application/vnd.docker.image.rootfs.diff.tar.gzip)
+            printf 'gzip -dc'
+            ;;
+        application/vnd.oci.image.layer.v1.tar+zstd)
+            printf 'zstd -dc'
+            ;;
+        *)
+            fail "layer media type '${1//[^A-Za-z0-9.+\/-]/?}' is not supported"
+            ;;
+    esac
+}
+
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' >&2
+    exit 1
+fi
+layout="$1"
+rootfs="$2"
+config_out="${3:-}"
+
+[ -f "$layout/index.json" ] || fail "index.json is missing from the layout"
+[ -f "$layout/oci-layout" ] || fail "oci-layout is missing from the layout"
+
+# A manifest without a platform counts, so an index with a single untagged
+# image is accepted and one with several candidates is refused.
+selector='[ .manifests[]? | select(.platform == null or (.platform.os == "linux" and .platform.architecture == "amd64")) ]'
+count="$(jqr -r "$selector | length" "$layout/index.json")" || fail "index.json is not valid JSON"
+[ "$count" = '1' ] || fail "expected exactly one linux/amd64 manifest, found ${count:-none}"
+
+manifest_digest="$(jqr -r "$selector | .[0].digest // \"\"" "$layout/index.json")"
+manifest_type="$(jqr -r "$selector | .[0].mediaType // \"\"" "$layout/index.json")"
+case "$manifest_type" in
+    "$OCI_MANIFEST" | "$DOCKER_MANIFEST") ;;
+    *) fail "manifest media type '${manifest_type//[^A-Za-z0-9.+\/-]/?}' is not supported" ;;
+esac
+verify_blob "$manifest_digest"
+manifest="$(blob_path "$manifest_digest")"
+
+config_digest="$(jqr -r '.config.digest // ""' "$manifest")"
+config_type="$(jqr -r '.config.mediaType // ""' "$manifest")"
+case "$config_type" in
+    "$OCI_CONFIG" | "$DOCKER_CONFIG") ;;
+    *) fail "config media type '${config_type//[^A-Za-z0-9.+\/-]/?}' is not supported" ;;
+esac
+verify_blob "$config_digest"
+
+layer_count="$(jqr -r '.layers | length' "$manifest")"
+[ "$layer_count" -ge 1 ] || fail "the manifest has no layers"
+
+# Refuse a layer whose entries could land outside the root filesystem or
+# create device nodes, before anything is unpacked.
+listing="$(mktemp)"
+trap 'rm -f "$listing"' EXIT
+index=0
+while IFS=$'\t' read -r layer_type layer_digest; do
+    index=$((index + 1))
+    decompress="$(layer_decompressor "$layer_type")"
+    layer="$(blob_path "$layer_digest")"
+    [ -f "$layer" ] || fail "layer $index ($layer_digest) is missing"
+
+    # shellcheck disable=SC2086 # the decompressor is a fixed command with flags
+    $decompress <"$layer" | tar -tPf - >"$listing" 2>/dev/null \
+        || fail "layer $index ($layer_digest) cannot be read"
+    if grep -Eq '^/' "$listing"; then
+        fail "layer $index holds an absolute path: $(grep -Em1 '^/' "$listing")"
+    fi
+    if grep -Eq '(^|/)\.\.(/|$)' "$listing"; then
+        fail "layer $index holds a path that leaves the root: $(grep -Em1 '(^|/)\.\.(/|$)' "$listing")"
+    fi
+
+    # shellcheck disable=SC2086
+    $decompress <"$layer" | tar -tvPf - 2>/dev/null | cut -c1 | sort -u >"$listing" \
+        || fail "layer $index ($layer_digest) cannot be read"
+    if grep -Eq '^[bc]$' "$listing"; then
+        fail "layer $index holds a device node"
+    fi
+done < <(jqr -r '.layers[] | [.mediaType // "", .digest // ""] | @tsv' "$manifest")
+
+# Write the manifest with OCI media types and point index.json at it.
+normalised="$(mktemp)"
+trap 'rm -f "$listing" "$normalised"' EXIT
+# shellcheck disable=SC2016 # the dollar signs belong to jq
+jqr -c --arg manifest "$OCI_MANIFEST" --arg config "$OCI_CONFIG" '
+    def oci_layer:
+        if . == "application/vnd.docker.image.rootfs.diff.tar.gzip" then "application/vnd.oci.image.layer.v1.tar+gzip"
+        elif . == "application/vnd.docker.image.rootfs.diff.tar" then "application/vnd.oci.image.layer.v1.tar"
+        else . end;
+    .mediaType = $manifest
+    | .config.mediaType = $config
+    | .layers |= map(.mediaType |= oci_layer)
+' "$manifest" >"$normalised"
+new_digest="$(sha256sum <"$normalised" | cut -d' ' -f1)"
+new_size="$(wc -c <"$normalised" | tr -d ' ')"
+cp "$normalised" "$layout/blobs/sha256/$new_digest"
+
+# shellcheck disable=SC2016
+jqr -n --arg index "$OCI_INDEX" --arg manifest "$OCI_MANIFEST" --arg digest "sha256:$new_digest" \
+    --argjson size "$new_size" --arg ref "$REF_NAME" '{
+        schemaVersion: 2,
+        mediaType: $index,
+        manifests: [{
+            mediaType: $manifest,
+            digest: $digest,
+            size: $size,
+            platform: { architecture: "amd64", os: "linux" },
+            annotations: { "org.opencontainers.image.ref.name": $ref }
+        }]
+    }' >"$layout/index.json.new"
+mv "$layout/index.json.new" "$layout/index.json"
+
+if [ -n "$config_out" ]; then
+    mkdir -p "$(dirname "$config_out")"
+    cp "$(blob_path "$config_digest")" "$config_out"
+fi
+
+printf 'unpack-oci: unpacking %s layers of %s\n' "$layer_count" "$manifest_digest"
+umoci raw unpack --image "$layout:$REF_NAME" "$rootfs"

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Extracts the root filesystem of UniFi OS Server from its installer.
+#
+# Usage: extract-rootfs <installer> <rootfs-dir> <meta-dir>
+#
+# The installer is an executable with a ZIP archive appended. The archive holds
+# image.tar, an OCI image layout. The vendor's image configuration and its port
+# and mount lists are copied to <meta-dir> for later inspection.
+
+set -euo pipefail
+
+[ "$#" -eq 3 ] || {
+    sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2
+    exit 1
+}
+installer="$1"
+rootfs="$2"
+meta="$3"
+here="$(cd "$(dirname "$0")" && pwd)"
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$meta" "$work/zip" "$work/oci"
+
+# unzip exits 1 for the warning about the executable in front of the archive;
+# anything higher is a real error.
+status=0
+unzip -q -o "$installer" image.tar mounts.json portmap.json -d "$work/zip" || status=$?
+if [ "$status" -gt 1 ] || [ ! -s "$work/zip/image.tar" ]; then
+    printf 'extract-rootfs: the installer holds no readable image.tar (unzip exit %s)\n' "$status" >&2
+    exit 3
+fi
+for name in mounts.json portmap.json; do
+    if [ -f "$work/zip/$name" ]; then
+        cp "$work/zip/$name" "$meta/$name"
+    fi
+done
+
+tar -xf "$work/zip/image.tar" -C "$work/oci"
+rm -f "$work/zip/image.tar"
+
+"$here/unpack-oci" "$work/oci" "$rootfs" "$meta/config.json"
+
+printf 'extract-rootfs: vendor image configuration:\n'
+jq '{config, architecture, os, created}' "$meta/config.json"

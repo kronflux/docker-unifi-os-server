@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Adapts systemd's configuration in the vendor root filesystem to this image.
+#
+# Usage: adapt-systemd <rootfs-dir>
+#
+# The state directories listed in usr/local/lib/uos/state-paths are links into
+# /config when the container runs. systemd-tmpfiles does not follow such a
+# link when /config belongs to another user than root: it logs a warning for
+# every line that names a path in a state directory and does not apply the
+# line. Each file of usr/lib/tmpfiles.d with such lines gets a copy without
+# them in etc/tmpfiles.d, which takes its place.
+#
+# The directories those lines would create directly in a state directory are
+# written to usr/local/share/uos/state-dirs, and the image creates them itself
+# at every start. Those in /var/log are not listed: the image ships them, and
+# they are kept in /config. A line that asks for anything else stops the
+# build.
+#
+# The cryptsetup and veritysetup generators prepare encrypted and verified
+# block devices from the kernel command line. A container has neither, and on
+# some hosts both fail at every start, so they are masked.
+
+set -euo pipefail
+
+if [ "$#" -ne 1 ]; then
+    sed -n '2,4p' "$0" | sed 's/^# \{0,1\}//' >&2
+    exit 1
+fi
+rootfs="$1"
+readonly STATE_PATHS="$rootfs/usr/local/lib/uos/state-paths"
+readonly STATE_DIRS="$rootfs/usr/local/share/uos/state-dirs"
+
+[ -d "$rootfs/usr/lib/tmpfiles.d" ] || {
+    echo "adapt-systemd: $rootfs/usr/lib/tmpfiles.d is missing" >&2
+    exit 1
+}
+[ -f "$STATE_PATHS" ] || {
+    echo "adapt-systemd: $STATE_PATHS is missing" >&2
+    exit 1
+}
+
+paths=''
+while read -r store path _; do
+    case "$store" in '' | '#'*) continue ;; esac
+    if [[ ! "$path" =~ ^(/[A-Za-z0-9_-]+)+$ ]]; then
+        echo "adapt-systemd: the state path '$path' has characters this script does not handle" >&2
+        exit 1
+    fi
+    paths="${paths:+$paths|}$path"
+done <"$STATE_PATHS"
+[ -n "$paths" ] || {
+    echo "adapt-systemd: $STATE_PATHS lists no path" >&2
+    exit 1
+}
+# A tmpfiles line whose path is a state directory or lies in one.
+readonly STATE_LINE="^[^#[:space:]]+[[:space:]]+($paths)(/|[[:space:]]|\$)"
+
+mkdir -p "$rootfs/etc/tmpfiles.d" "$(dirname "$STATE_DIRS")"
+{
+    printf '# Directories inside the state directories that the tmpfiles configuration of\n'
+    printf '# this release creates. Written when the image is built.\n'
+    printf '# <path> <mode> <user> <group> <always|create: when the owner and mode are set>\n'
+} >"$STATE_DIRS"
+
+for file in "$rootfs"/usr/lib/tmpfiles.d/*.conf; do
+    [ -f "$file" ] || continue
+    grep -Eq "$STATE_LINE" "$file" || continue
+    name="$(basename "$file")"
+    copy="$rootfs/etc/tmpfiles.d/$name"
+    if [ -e "$copy" ] || [ -L "$copy" ]; then
+        echo "adapt-systemd: etc/tmpfiles.d/$name exists already" >&2
+        exit 1
+    fi
+    {
+        printf '# usr/lib/tmpfiles.d/%s without its lines for the state directories, which are\n' "$name"
+        printf '# links into /config in this image.\n'
+        grep -Ev "$STATE_LINE" "$file" || true
+    } >"$copy"
+    chmod 0644 "$copy"
+    printf 'adapt-systemd: etc/tmpfiles.d/%s leaves out %s line(s) for state directories\n' "$name" "$(grep -Ec "$STATE_LINE" "$file")"
+
+    # Lines that create a directory directly in a state directory are listed.
+    # A mode with the prefix ":" or "~" is not forced on a directory that
+    # exists already. A line that creates a state directory itself needs
+    # nothing: the directory exists. Lines for /var/log are left out as they
+    # are. Every other line is refused, so that a release which needs more
+    # there does not lose it unnoticed.
+    unhandled="$(grep -E "$STATE_LINE" "$file" | awk -v state="^($paths)$" -v child="^($paths)/[^/%]+$" -v list="$STATE_DIRS" '
+        $2 ~ /^\/var\/log(\/|$)/ { next }
+        $1 ~ /^[dqQv]!?$/ && $2 ~ state { next }
+        $1 ~ /^[dqQv]!?$/ && $2 ~ child {
+            mode = $3
+            when = (mode ~ /^[~:]/) ? "create" : "always"
+            sub(/^[~:]+/, "", mode)
+            if (mode == "" || mode == "-") mode = "0755"
+            user = ($4 == "") ? "-" : $4
+            group = ($5 == "") ? "-" : $5
+            if (mode ~ /^[0-7]+$/ && user ~ /^[A-Za-z0-9_.-]+$/ && group ~ /^[A-Za-z0-9_.-]+$/) {
+                print $2, mode, user, group, when >>list
+                next
+            }
+        }
+        { print }')"
+    if [ -n "$unhandled" ]; then
+        printf 'adapt-systemd: usr/lib/tmpfiles.d/%s has lines for state directories that this script cannot reproduce:\n%s\n' "$name" "$unhandled" >&2
+        exit 1
+    fi
+done
+chmod 0644 "$STATE_DIRS"
+printf 'adapt-systemd: %s directories are created at start\n' "$(grep -vc '^#' "$STATE_DIRS" || true)"
+grep -v '^#' "$STATE_DIRS" | sed 's/^/adapt-systemd:   /' || true
+
+for generator in systemd-cryptsetup-generator systemd-veritysetup-generator; do
+    if [ -e "$rootfs/usr/lib/systemd/system-generators/$generator" ] \
+        || { [ ! -L "$rootfs/lib" ] && [ -e "$rootfs/lib/systemd/system-generators/$generator" ]; }; then
+        mkdir -p "$rootfs/etc/systemd/system-generators"
+        ln -sfn /dev/null "$rootfs/etc/systemd/system-generators/$generator"
+        printf 'adapt-systemd: masked %s\n' "$generator"
+    fi
+done

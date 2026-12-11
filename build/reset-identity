@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Removes the identity the vendor image ships, so that no two installations
+# share it. The entrypoint creates new values on first start.
+#
+# Usage: reset-identity <rootfs-dir>
+
+set -euo pipefail
+
+if [ "$#" -ne 1 ]; then
+    sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//' >&2
+    exit 1
+fi
+rootfs="$1"
+
+: >"$rootfs/etc/machine-id"
+chmod 0444 "$rootfs/etc/machine-id"
+rm -f "$rootfs/etc/ssl/private/ssl-cert-snakeoil.key" "$rootfs/etc/ssl/certs/ssl-cert-snakeoil.pem"
+if [ -e "$rootfs/var/lib/dbus/machine-id" ] && [ ! -L "$rootfs/var/lib/dbus/machine-id" ]; then
+    : >"$rootfs/var/lib/dbus/machine-id"
+fi
+
+# Nothing that identifies an installation may be left.
+leftover="$(find "$rootfs/etc/ssh" "$rootfs/data" "$rootfs/etc/rabbitmq" "$rootfs/etc/ssl/private" "$rootfs/usr/local/share/uos" \
+    -type f \( -name '*key*' -o -name '*.pem' -o -name 'uos_uuid' \) ! -name '*.pub' 2>/dev/null || true)"
+if [ -n "$leftover" ]; then
+    printf 'reset-identity: these files identify an installation and are still in the image:\n%s\n' "$leftover" >&2
+    exit 1
+fi
+echo 'reset-identity: the machine id and the default TLS key are removed'
