@@ -1,0 +1,47 @@
+name: Bug report
+description: The container does not start or does not behave as the README says.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This project packages UniFi OS Server; it does not change it. Remove passwords and public addresses from anything you paste.
+  - type: input
+    id: tag
+    attributes:
+      label: Image tag
+      description: "The tag you run, or the output of: docker exec unifi-os-server cat /build_version"
+    validations:
+      required: true
+  - type: dropdown
+    id: host
+    attributes:
+      label: Host
+      options:
+        - Linux with Docker
+        - Unraid
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: run
+    attributes:
+      label: How the container is started
+      description: Your Compose file, docker run command or the changes you made to the Unraid template.
+      render: yaml
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected and what happened
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Container log
+      description: "The output of: docker logs unifi-os-server 2>&1 | head -n 80"
+      render: text
+    validations:
+      required: true
