@@ -1,0 +1,47 @@
+<?xml version="1.0"?>
+<Container version="2">
+    <Name>unifi-os-server</Name>
+    <Repository>ghcr.io/kronflux/unifi-os-server</Repository>
+    <Registry>https://github.com/kronflux/docker-unifi-os-server/pkgs/container/unifi-os-server</Registry>
+    <Network>bridge</Network>
+    <Privileged>false</Privileged>
+    <Support>https://github.com/kronflux/docker-unifi-os-server/issues</Support>
+    <Shell>bash</Shell>
+    <GitHub>https://github.com/kronflux/docker-unifi-os-server</GitHub>
+    <ReadMe>https://github.com/kronflux/docker-unifi-os-server#readme</ReadMe>
+    <Project>https://ui.com/</Project>
+    <Overview>UniFi OS Server is Ubiquiti's self-hosted platform for managing UniFi devices. It runs the UniFi Network application together with the services it needs, including its databases, in one container. This image is built from Ubiquiti's installer by an independent project and is not supported by Ubiquiti. Set UOS_SYSTEM_IP to the address of this server before the first start, then open the WebUI to set it up.</Overview>
+    <Category>Network:Management</Category>
+    <WebUI>https://[IP]:[PORT:443]/</WebUI>
+    <TemplateURL>https://raw.githubusercontent.com/kronflux/docker-unifi-os-server/main/unraid/unifi-os-server.xml</TemplateURL>
+    <Icon>https://raw.githubusercontent.com/kronflux/docker-unifi-os-server/main/unraid/icon.png</Icon>
+    <ExtraParams>--cgroupns=host --cap-add=NET_RAW --cap-add=NET_ADMIN --tmpfs /run:exec --tmpfs /run/lock --tmpfs /tmp:exec --tmpfs /var/opt/unifi/tmp:size=64m --stop-timeout=120 --ulimit nofile=65536:65536</ExtraParams>
+    <PostArgs/>
+    <CPUset/>
+    <Requires>A host with cgroup v2 (Unraid 6.12 or later).</Requires>
+    <Config Name="WebUI" Target="443" Default="11443" Mode="tcp" Description="Web interface and API." Type="Port" Display="always" Required="true" Mask="false">11443</Config>
+    <Config Name="Port: 8080" Target="8080" Default="8080" Mode="tcp" Description="Device communication (inform). The host port must stay 8080." Type="Port" Display="always" Required="true" Mask="false">8080</Config>
+    <Config Name="Port: 3478" Target="3478" Default="3478" Mode="udp" Description="STUN, used for adoption and remote access." Type="Port" Display="always" Required="true" Mask="false">3478</Config>
+    <Config Name="Port: 10001" Target="10001" Default="10001" Mode="udp" Description="Device discovery." Type="Port" Display="always" Required="true" Mask="false">10001</Config>
+    <Config Name="Port: 10003" Target="10003" Default="10003" Mode="udp" Description="Device discovery." Type="Port" Display="always" Required="true" Mask="false">10003</Config>
+    <Config Name="Port: 8443" Target="8443" Default="8443" Mode="tcp" Description="The Network application directly. Optional." Type="Port" Display="advanced" Required="false" Mask="false">8443</Config>
+    <Config Name="Port: 8444" Target="8444" Default="8444" Mode="tcp" Description="Hotspot portal (secure). Optional." Type="Port" Display="advanced" Required="false" Mask="false">8444</Config>
+    <Config Name="Port: 8843" Target="8843" Default="8843" Mode="tcp" Description="Guest portal, HTTPS redirect. Optional." Type="Port" Display="advanced" Required="false" Mask="false">8843</Config>
+    <Config Name="Port: 8880" Target="8880" Default="8880" Mode="tcp" Description="Guest portal, HTTP redirect. Optional." Type="Port" Display="advanced" Required="false" Mask="false">8880</Config>
+    <Config Name="Port: 8881" Target="8881" Default="8881" Mode="tcp" Description="Guest portal redirect. Optional." Type="Port" Display="advanced" Required="false" Mask="false">8881</Config>
+    <Config Name="Port: 8882" Target="8882" Default="8882" Mode="tcp" Description="Guest portal redirect. Optional." Type="Port" Display="advanced" Required="false" Mask="false">8882</Config>
+    <Config Name="Port: 6789" Target="6789" Default="6789" Mode="tcp" Description="Mobile speed test. Optional." Type="Port" Display="advanced" Required="false" Mask="false">6789</Config>
+    <Config Name="Port: 5514" Target="5514" Default="5514" Mode="udp" Description="Remote syslog capture. Optional." Type="Port" Display="advanced" Required="false" Mask="false">5514</Config>
+    <Config Name="Port: 5671" Target="5671" Default="5671" Mode="tcp" Description="Traffic flow logging for UXG gateways. Optional." Type="Port" Display="advanced" Required="false" Mask="false">5671</Config>
+    <Config Name="Port: 28082" Target="28082" Default="28082" Mode="tcp" Description="Packet capture and support file downloads. Optional." Type="Port" Display="advanced" Required="false" Mask="false">28082</Config>
+    <Config Name="Appdata" Target="/config" Default="/mnt/user/appdata/unifi-os-server" Mode="rw" Description="All state of the installation: databases, certificates, backups and logs. One container per folder. Databases are faster on a cache or pool path such as /mnt/cache/appdata/unifi-os-server than through /mnt/user." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/unifi-os-server</Config>
+    <Config Name="cgroup" Target="/sys/fs/cgroup" Default="/sys/fs/cgroup" Mode="rw" Description="systemd inside the container needs the host's cgroup tree. Do not change." Type="Path" Display="advanced-hide" Required="true" Mask="false">/sys/fs/cgroup</Config>
+    <Config Name="UOS_SYSTEM_IP" Target="UOS_SYSTEM_IP" Default="" Mode="" Description="The IP address or host name of this server, as UniFi devices reach it. Devices are told to report (inform) to this address." Type="Variable" Display="always" Required="true" Mask="false"></Config>
+    <Config Name="UOS_LOG_JOURNAL" Target="UOS_LOG_JOURNAL" Default="true" Mode="" Description="Copy the log of the services inside the container to the container log. true or false." Type="Variable" Display="advanced" Required="false" Mask="false">true</Config>
+    <Config Name="UOS_UUID" Target="UOS_UUID" Default="" Mode="" Description="Instance UUID to use on the first start, for moving an existing installation. Leave empty to generate one." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
+    <Config Name="POSTGRES_HOST" Target="POSTGRES_HOST" Default="" Mode="" Description="Leave empty to use the bundled database. Set it to the host of a PostgreSQL server to keep the Network application's database there; user and password are then required." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
+    <Config Name="POSTGRES_PORT" Target="POSTGRES_PORT" Default="5432" Mode="" Description="Port of the external PostgreSQL." Type="Variable" Display="advanced" Required="false" Mask="false">5432</Config>
+    <Config Name="POSTGRES_USER" Target="POSTGRES_USER" Default="" Mode="" Description="Role on the external PostgreSQL. It needs LOGIN and CREATEDB." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
+    <Config Name="POSTGRES_PASS" Target="POSTGRES_PASS" Default="" Mode="" Description="Password of that role. Write it as it is." Type="Variable" Display="advanced" Required="false" Mask="true"></Config>
+    <Config Name="POSTGRES_DBNAME" Target="POSTGRES_DBNAME" Default="unifi-network" Mode="" Description="Name of the Network application's database on the external PostgreSQL." Type="Variable" Display="advanced" Required="false" Mask="false">unifi-network</Config>
+</Container>

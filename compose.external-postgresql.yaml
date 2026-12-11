@@ -1,0 +1,84 @@
+# UniFi OS Server with the Network application's database on a PostgreSQL
+# server in a container of its own.
+#
+# UniFi OS Server bundles its databases, so most installations do not need
+# this file; use compose.yaml instead.
+#
+# Before the first start, create the password file and give it to the user
+# the PostgreSQL container runs as (id 999), readable by nobody else:
+#
+#   mkdir -p secrets
+#   printf '%s' 'choose-a-password' > secrets/postgres_password
+#   sudo chown 999:0 secrets/postgres_password
+#   sudo chmod 0400 secrets/postgres_password
+#
+# Then start with the address devices use to reach this host:
+#
+#   UOS_SYSTEM_IP=192.168.1.10 docker compose -f compose.external-postgresql.yaml up -d
+
+name: unifi-os-server
+
+services:
+  unifi-os-server:
+    image: ${UOS_IMAGE:-ghcr.io/kronflux/unifi-os-server:latest}
+    container_name: unifi-os-server
+    depends_on:
+      postgresql:
+        condition: service_healthy
+    cgroup: host
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    tmpfs:
+      - /run:exec
+      - /run/lock
+      - /tmp:exec
+      - /var/opt/unifi/tmp:size=64m
+    stop_grace_period: 120s
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    environment:
+      UOS_SYSTEM_IP: ${UOS_SYSTEM_IP:?set UOS_SYSTEM_IP to the address devices use to reach this host}
+      POSTGRES_HOST: postgresql
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: unifi
+      FILE__POSTGRES_PASS: /run/secrets/postgres_password
+      POSTGRES_DBNAME: unifi-network
+    secrets:
+      - postgres_password
+    volumes:
+      - /sys/fs/cgroup:/sys/fs/cgroup:rw
+      - ./config:/config
+    ports:
+      - "11443:443"
+      - "8080:8080"
+      - "3478:3478/udp"
+      - "10001:10001/udp"
+      - "10003:10003/udp"
+    restart: unless-stopped
+
+  postgresql:
+    image: postgres:17
+    container_name: unifi-os-server-postgresql
+    environment:
+      POSTGRES_USER: unifi
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      POSTGRES_DB: unifi-network
+    secrets:
+      - postgres_password
+    volumes:
+      - ./postgresql:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-h", "127.0.0.1", "-U", "unifi", "-d", "unifi-network"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+    # The database port is not published: only UniFi OS Server reaches it.
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password

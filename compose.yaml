@@ -1,0 +1,57 @@
+# UniFi OS Server with everything in one container, including its databases.
+# Start it with the address devices use to reach this host:
+#
+#   UOS_SYSTEM_IP=192.168.1.10 docker compose up -d
+#
+# then open https://<this host>:11443/ to set it up.
+
+name: unifi-os-server
+
+services:
+  unifi-os-server:
+    image: ghcr.io/kronflux/unifi-os-server:latest
+    container_name: unifi-os-server
+    # systemd runs inside the container. It needs the host's cgroup tree
+    # writable, two network capabilities and executable tmpfs mounts. It does
+    # not need privileged mode.
+    cgroup: host
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    tmpfs:
+      - /run:exec
+      - /run/lock
+      - /tmp:exec
+      - /var/opt/unifi/tmp:size=64m
+    stop_grace_period: 120s
+    # nginx and the message bus ask for this many open files; some hosts give
+    # containers fewer.
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    environment:
+      # The address or host name that UniFi devices use to reach this host.
+      UOS_SYSTEM_IP: ${UOS_SYSTEM_IP:?set UOS_SYSTEM_IP to the address devices use to reach this host}
+      # TZ: America/Toronto
+    volumes:
+      - /sys/fs/cgroup:/sys/fs/cgroup:rw
+      - ./config:/config
+    ports:
+      - "11443:443"       # web interface and API
+      - "8080:8080"       # device communication (inform); keep the host port at 8080
+      - "3478:3478/udp"   # STUN
+      - "10001:10001/udp" # device discovery
+      - "10003:10003/udp" # device discovery
+      # Optional, by feature:
+      # - "8443:8443"       # Network application directly
+      # - "8444:8444"       # hotspot portal (secure)
+      # - "8843:8843"       # guest portal, HTTPS redirect
+      # - "8880:8880"       # guest portal, HTTP redirect
+      # - "8881:8881"       # guest portal redirect
+      # - "8882:8882"       # guest portal redirect
+      # - "6789:6789"       # mobile speed test
+      # - "5514:5514/udp"   # remote syslog capture
+      # - "5671:5671"       # traffic flow logging for UXG gateways
+      # - "28082:28082"     # packet capture and support file downloads
+    restart: unless-stopped
