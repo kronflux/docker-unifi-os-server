@@ -1,0 +1,298 @@
+name: release
+
+# Builds, tests and publishes the image for one UniFi OS Server release.
+#
+# The image tag X.Y.Z-rN never moves; N rises when this repository changes the
+# image for the same release, or when Ubiquiti releases an update for an
+# application in it. X.Y.Z, X.Y and latest move to the newest build, after the
+# pushed image itself has been started once. Running the workflow again for a
+# commit and release that are already published, with no application update
+# pending, builds nothing and only makes sure the moving tags and the GitHub
+# release are in place.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - "root/**"
+      - "build/**"
+  workflow_dispatch:
+    inputs:
+      uos_version:
+        description: "Release to publish (X.Y.Z); empty means the latest"
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      uos_version:
+        type: string
+        default: ""
+      force_fail:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/kronflux/unifi-os-server
+
+jobs:
+  plan:
+    name: Decide what to publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      url: ${{ steps.release.outputs.url }}
+      sha256: ${{ steps.release.outputs.sha256 }}
+      changelog: ${{ steps.release.outputs.changelog }}
+      revision: ${{ steps.revision.outputs.revision }}
+      publish: ${{ steps.revision.outputs.publish }}
+      newest: ${{ steps.revision.outputs.newest }}
+      move_series: ${{ steps.revision.outputs.move_series }}
+      move_latest: ${{ steps.revision.outputs.move_latest }}
+    steps:
+      - name: Only the main branch is published
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::releases are published from main only, not from $GITHUB_REF"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve the release
+        id: release
+        env:
+          WANTED: ${{ inputs.uos_version }}
+        run: |
+          if [ -n "$WANTED" ]; then
+            build/resolve-release --version "$WANTED" --github-output
+          else
+            build/resolve-release --latest --github-output
+          fi
+          cat "$GITHUB_OUTPUT"
+
+      - name: Log in to the registry
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Choose the revision and the moving tags
+        id: revision
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          SHA256: ${{ steps.release.outputs.sha256 }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_FAIL: ${{ inputs.force_fail || false }}
+        run: |
+          # Tags already in the registry. Only "no such package" counts as
+          # none; any other failure stops the run, because guessing would
+          # overwrite a tag that must never move.
+          code=$(curl -sS -o tags.json -w '%{http_code}' \
+            -H "Authorization: Bearer $(printf '%s' "$TOKEN" | base64 -w0)" \
+            "https://ghcr.io/v2/${IMAGE#ghcr.io/}/tags/list?n=10000")
+          case "$code" in
+            200) tags=$(jq -r '.tags[]?' tags.json) ;;
+            404) tags='' ;;
+            *)
+              echo "::error::the registry answered $code when asked for the existing tags"
+              head -c 500 tags.json || true
+              exit 1
+              ;;
+          esac
+          printf 'tags in the registry:\n%s\n' "${tags:-(none)}"
+
+          highest=0
+          publish=true
+          revision=''
+          while read -r tag; do
+            [[ "$tag" =~ ^${VERSION//./\\.}-r([0-9]+)$ ]] || continue
+            n=${BASH_REMATCH[1]}
+            if [ "$n" -gt "$highest" ]; then highest=$n; fi
+            labels=$(docker buildx imagetools inspect "$IMAGE:$tag" --format '{{json .Image.Config.Labels}}' 2>/dev/null || echo '{}')
+            if [ "$(jq -r '."org.opencontainers.image.revision" // ""' <<<"$labels")" = "$GITHUB_SHA" ] \
+              && [ "$(jq -r '."io.github.kronflux.uos.sha256" // ""' <<<"$labels")" = "$SHA256" ]; then
+              # The same commit and installer count as published only while
+              # Ubiquiti has no newer application than the image holds. An
+              # image that cannot say counts as one that needs a new build.
+              if pending=$(docker run --rm --entrypoint /usr/local/lib/uos/app-updates "$IMAGE:$tag" list) && [ -z "$pending" ]; then
+                revision=$n
+                publish=false
+              else
+                echo "$IMAGE:$tag is built from this commit and installer, but application updates are pending: ${pending:-unknown}"
+              fi
+              docker image rm "$IMAGE:$tag" >/dev/null 2>&1 || true
+            fi
+          done <<<"$tags"
+          # A run that is asked to fail must reach the tests, so it never
+          # counts as published already.
+          if [ "$FORCE_FAIL" = "true" ]; then
+            revision=''
+            publish=true
+          fi
+          if [ -z "$revision" ]; then revision=$((highest + 1)); fi
+          # The moving tags follow the highest revision only, so running an
+          # old commit again cannot move them back.
+          newest=true
+          if [ "$revision" -lt "$highest" ]; then newest=false; fi
+
+          # X.Y moves when no newer release of that series is published,
+          # latest when no newer release at all is.
+          move_series=true
+          move_latest=true
+          series=${VERSION%.*}
+          while read -r tag; do
+            [[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+            if [ "$(build/compare-versions "$tag" "$VERSION")" = newer ]; then
+              move_latest=false
+              if [ "${tag%.*}" = "$series" ]; then move_series=false; fi
+            fi
+          done <<<"$tags"
+
+          {
+            echo "revision=$revision"
+            echo "publish=$publish"
+            echo "newest=$newest"
+            echo "move_series=$move_series"
+            echo "move_latest=$move_latest"
+          } >> "$GITHUB_OUTPUT"
+          echo "release $VERSION, revision r$revision, publish=$publish, newest=$newest, move X.Y=$move_series, move latest=$move_latest"
+
+  test:
+    name: Test
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+    with:
+      scope: full
+      uos_version: ${{ needs.plan.outputs.version }}
+      uos_url: ${{ needs.plan.outputs.url }}
+      uos_sha256: ${{ needs.plan.outputs.sha256 }}
+      force_fail: ${{ inputs.force_fail || false }}
+
+  publish:
+    name: Publish
+    needs: [plan, test]
+    # Runs after the tests passed, and also when nothing needs building, to
+    # finish a publication that an earlier run started and did not complete.
+    if: always() && needs.plan.result == 'success' && (needs.test.result == 'success' || (needs.test.result == 'skipped' && needs.plan.outputs.publish == 'false'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      URL: ${{ needs.plan.outputs.url }}
+      SHA256: ${{ needs.plan.outputs.sha256 }}
+      CHANGELOG: ${{ needs.plan.outputs.changelog }}
+      REVISION: r${{ needs.plan.outputs.revision }}
+      BUILD: ${{ needs.plan.outputs.publish }}
+      NEWEST: ${{ needs.plan.outputs.newest }}
+      MOVE_SERIES: ${{ needs.plan.outputs.move_series }}
+      MOVE_LATEST: ${{ needs.plan.outputs.move_latest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        if: env.BUILD == 'true'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+
+      - name: Log in to the registry
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build and push
+        if: env.BUILD == 'true'
+        run: |
+          # Attestations need the container builder, not Docker's built-in one.
+          docker buildx create --name release --use
+          docker buildx build --progress=plain --push \
+            --platform linux/amd64 \
+            --provenance=true --sbom=true \
+            --build-arg "UOS_VERSION=$VERSION" \
+            --build-arg "UOS_URL=$URL" \
+            --build-arg "UOS_SHA256=$SHA256" \
+            --build-arg "IMAGE_REVISION=$REVISION" \
+            --build-arg "VCS_REF=$GITHUB_SHA" \
+            --build-arg "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -t "$IMAGE:$VERSION-$REVISION" .
+
+      - name: Start the pushed image
+        if: env.BUILD == 'true'
+        run: |
+          # The image that was tested was built in another job. This is the
+          # one users will pull, so it is started once before any tag that
+          # users follow points at it.
+          docker pull "$IMAGE:$VERSION-$REVISION"
+          tests/boot-test.sh "$IMAGE:$VERSION-$REVISION" boot
+
+      - name: Move the tags
+        run: |
+          if [ "$NEWEST" != "true" ]; then
+            echo "a higher revision of $VERSION is published; the moving tags stay where they are"
+            exit 0
+          fi
+          digest() {
+            docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}' 2>/dev/null || true
+          }
+          target=$(digest "$IMAGE:$VERSION-$REVISION")
+          if [ -z "$target" ]; then
+            echo "::error::$IMAGE:$VERSION-$REVISION is not in the registry"
+            exit 1
+          fi
+          tags=("$VERSION")
+          if [ "$MOVE_SERIES" = "true" ]; then tags+=("${VERSION%.*}"); fi
+          if [ "$MOVE_LATEST" = "true" ]; then tags+=("latest"); fi
+          for tag in "${tags[@]}"; do
+            if [ "$(digest "$IMAGE:$tag")" = "$target" ]; then
+              echo "$IMAGE:$tag already points to $target"
+            else
+              docker buildx imagetools create -t "$IMAGE:$tag" "$IMAGE:$VERSION-$REVISION"
+            fi
+          done
+          for tag in "$VERSION-$REVISION" "${tags[@]}"; do
+            echo "== $IMAGE:$tag"
+            docker buildx imagetools inspect "$IMAGE:$tag"
+          done
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          network=$(docker run --rm --network none --entrypoint dpkg-query "$IMAGE:$VERSION-$REVISION" -W -f='${Version}' unifi 2>/dev/null || true)
+          {
+            echo "UniFi OS Server $VERSION, image revision $REVISION."
+            if [ -n "$network" ]; then
+              echo
+              echo "Network application $network."
+            fi
+            echo
+            echo "    docker pull $IMAGE:$VERSION-$REVISION"
+            if [ -n "$CHANGELOG" ]; then
+              echo
+              echo "Ubiquiti's release notes: $CHANGELOG"
+            fi
+          } > notes.md
+          if gh release view "v$VERSION-$REVISION" >/dev/null 2>&1; then
+            echo "the release v$VERSION-$REVISION exists"
+          else
+            gh release create "v$VERSION-$REVISION" --title "UniFi OS Server $VERSION ($REVISION)" --notes-file notes.md --target "$GITHUB_SHA"
+          fi

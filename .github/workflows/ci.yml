@@ -1,0 +1,334 @@
+name: ci
+
+# Lints the repository, builds the image and tests it. "core" runs the checks
+# every change needs; "full" adds every boot case and the upgrade from the
+# previous release. The release workflow calls this workflow with "full".
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: "core runs the checks needed on every change; full adds the slower ones"
+        type: choice
+        options: [core, full]
+        default: core
+  workflow_call:
+    inputs:
+      scope:
+        type: string
+        default: full
+      uos_version:
+        description: "Release to build; empty means the latest"
+        type: string
+        default: ""
+      uos_url:
+        description: "Download URL of that release; with uos_sha256, skips the lookup"
+        type: string
+        default: ""
+      uos_sha256:
+        description: "SHA-256 of that release's installer"
+        type: string
+        default: ""
+      force_fail:
+        description: "Make the recorded-facts comparison fail, to test failure handling"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.uos_version }}
+  cancel-in-progress: ${{ github.workflow == 'ci' && (github.event_name == 'push' || github.event_name == 'pull_request') }}
+
+env:
+  HADOLINT_IMAGE: hadolint/hadolint@sha256:a1d49ae1a4e83c1dbad26b8c1ad7588c8bd1e04f4866b34ad3cac50335198552
+  ACTIONLINT_IMAGE: rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+  SCOPE: ${{ inputs.scope || 'core' }}
+
+jobs:
+  lint:
+    name: Unit tests and lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Executable bits and line endings
+        run: |
+          bad=0
+          while IFS= read -r line; do
+            mode=${line%% *}
+            path=${line##*$'\t'}
+            if [ "$mode" != "100755" ]; then
+              echo "::error file=$path::not executable in the index"
+              bad=1
+            fi
+          done < <(git ls-files -s -- build ':(glob)tests/*.sh' ':(glob)tests/unit/*.test.sh' tests/unit/run.sh root/usr/local/bin root/etc/uos-init.d)
+          while IFS= read -r line; do
+            case "$line" in
+              i/lf*|i/none*|i/-text*) ;;
+              *) echo "::error::not stored with LF line endings: $line"; bad=1 ;;
+            esac
+          done < <(git ls-files --eol)
+          exit "$bad"
+
+      - name: Unit tests
+        run: bash tests/unit/run.sh
+
+      - name: Documentation agrees with the image
+        run: |
+          bash tests/check-docs.sh
+          for file in compose.yaml compose.external-postgresql.yaml; do
+            UOS_SYSTEM_IP=192.0.2.10 docker compose -f "$file" config -q
+          done
+
+      - name: shellcheck
+        run: |
+          mapfile -t files < <(git ls-files -- build ':(glob)tests/*.sh' ':(glob)tests/unit/*.sh' root/usr/local/bin root/etc/uos-init.d ':(glob)root/usr/local/lib/uos/*.sh')
+          shellcheck --version
+          shellcheck -x "${files[@]}"
+
+      - name: hadolint
+        run: docker run --rm -i "$HADOLINT_IMAGE" hadolint - < Dockerfile
+
+      - name: actionlint
+        run: docker run --rm -v "$PWD:/repo:ro" -w /repo "$ACTIONLINT_IMAGE" -color
+
+  resolve:
+    name: Resolve the release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      url: ${{ steps.release.outputs.url }}
+      sha256: ${{ steps.release.outputs.sha256 }}
+      previous: ${{ steps.previous.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ask the firmware API
+        id: release
+        env:
+          WANTED: ${{ inputs.uos_version }}
+          WANTED_URL: ${{ inputs.uos_url }}
+          WANTED_SHA256: ${{ inputs.uos_sha256 }}
+        run: |
+          # A caller that has already resolved the release passes all three
+          # values, so that what is tested is exactly what it will publish.
+          if [ -n "$WANTED_URL" ] || [ -n "$WANTED_SHA256" ]; then
+            build/resolve-release --check "$WANTED" "$WANTED_URL" "$WANTED_SHA256" --github-output
+          elif [ -n "$WANTED" ]; then
+            build/resolve-release --version "$WANTED" --github-output
+          else
+            build/resolve-release --latest --github-output
+          fi
+          cat "$GITHUB_OUTPUT"
+
+      - name: Find the release before it
+        id: previous
+        env:
+          THIS: ${{ steps.release.outputs.version }}
+        run: |
+          version=$(build/resolve-release --previous-to "$THIS" --get UOS_VERSION)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "previous release: $version"
+
+      - name: No release number is written into the repository
+        env:
+          THIS: ${{ steps.release.outputs.version }}
+          PREVIOUS: ${{ steps.previous.outputs.version }}
+        run: |
+          # Saved API responses and the tests that read them are the exception.
+          if git grep -nF -e "$THIS" -e "$PREVIOUS" -- . ':!tests'; then
+            echo "::error::a UniFi OS Server version number is written into a tracked file"
+            exit 1
+          fi
+
+  image:
+    name: Build and test the image
+    needs: [lint, resolve]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      UOS_VERSION: ${{ needs.resolve.outputs.version }}
+      UOS_URL: ${{ needs.resolve.outputs.url }}
+      UOS_SHA256: ${{ needs.resolve.outputs.sha256 }}
+      PREVIOUS_VERSION: ${{ needs.resolve.outputs.previous }}
+      FORCE_FAIL: ${{ inputs.force_fail }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Build
+        run: |
+          docker buildx build --progress=plain --load \
+            --build-arg "UOS_VERSION=$UOS_VERSION" \
+            --build-arg "UOS_URL=$UOS_URL" \
+            --build-arg "UOS_SHA256=$UOS_SHA256" \
+            --build-arg "IMAGE_REVISION=ci" \
+            --build-arg "VCS_REF=$GITHUB_SHA" \
+            --build-arg "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -t uos:ci .
+          df -h /
+
+      - name: Image metadata
+        run: |
+          docker image inspect uos:ci --format 'size={{.Size}} layers={{len .RootFS.Layers}}'
+          if [ "$(docker image inspect uos:ci --format '{{len .RootFS.Layers}}')" != "1" ]; then
+            echo "::error::the image must have exactly one filesystem layer"
+            exit 1
+          fi
+          docker image inspect uos:ci --format '{{json .Config}}' | jq .
+          label=$(docker image inspect uos:ci --format '{{ index .Config.Labels "io.github.kronflux.uos.version" }}')
+          if [ "$label" != "$UOS_VERSION" ]; then
+            echo "::error::label io.github.kronflux.uos.version is '$label', expected '$UOS_VERSION'"
+            exit 1
+          fi
+          docker run --rm --network none --entrypoint /bin/cat uos:ci /build_version | tee build_version
+          grep -Fx "UOS_VERSION=$UOS_VERSION" build_version
+          grep -Fx "UOS_SHA256=$UOS_SHA256" build_version
+
+      - name: Nothing in the image identifies an installation
+        run: tests/scan-layers.sh uos:ci
+
+      - name: Unit tests as root on the image's own tools
+        run: |
+          # Without this a failing test would be hidden by tee.
+          set -o pipefail
+          docker run --rm --network none -v "$PWD:/repo:ro" -w /repo --entrypoint /bin/bash uos:ci tests/unit/run.sh | tee "$RUNNER_TEMP/unit.log"
+          if grep -q '^SKIP' "$RUNNER_TEMP/unit.log"; then
+            echo "::error::a unit test was skipped inside the image"
+            exit 1
+          fi
+
+      - name: Recorded image facts
+        run: |
+          set -o pipefail
+          tests/inspect-rootfs.sh uos:ci | tee "$RUNNER_TEMP/rootfs-facts.txt"
+          if [ "$FORCE_FAIL" = "true" ]; then
+            echo "forced.failure: requested by the caller" >> "$RUNNER_TEMP/rootfs-facts.txt"
+          fi
+          if ! diff -u tests/expected/rootfs-facts.txt "$RUNNER_TEMP/rootfs-facts.txt"; then
+            echo "::error::the root filesystem of this release differs from tests/expected/rootfs-facts.txt"
+            exit 1
+          fi
+
+      - name: No application update is pending
+        run: |
+          pending=$(docker run --rm --entrypoint /usr/local/lib/uos/app-updates uos:ci list)
+          docker run --rm --network none --entrypoint dpkg-query uos:ci -W unifi
+          if [ -n "$pending" ]; then
+            echo "::error::the image was built with updates left to install: $pending"
+            exit 1
+          fi
+
+      - name: Fidelity against the vendor image
+        run: |
+          # The same build with the applications as the installer ships them
+          # must equal the vendor image, so that the updated applications are
+          # the only difference of the image above.
+          docker buildx build --progress=plain --load \
+            --build-arg "UOS_VERSION=$UOS_VERSION" \
+            --build-arg "UOS_URL=$UOS_URL" \
+            --build-arg "UOS_SHA256=$UOS_SHA256" \
+            --build-arg "UOS_APPS=shipped" \
+            --build-arg "IMAGE_REVISION=ci" \
+            -t uos:shipped . > "$RUNNER_TEMP/shipped-build.log" 2>&1 || { tail -n 60 "$RUNNER_TEMP/shipped-build.log"; exit 1; }
+          build/fetch-installer "$RUNNER_TEMP/installer"
+          tests/compare-rootfs.sh uos:shipped "$RUNNER_TEMP/installer/installer.bin"
+          rm -rf "$RUNNER_TEMP/installer"
+          docker image rm uos:shipped
+          df -h /
+
+      - name: Boot tests
+        run: |
+          if [ "$SCOPE" = "full" ]; then
+            tests/boot-test.sh uos:ci boot preflight badenv persist partial badstore mounts identity postgres_external stop
+          else
+            tests/boot-test.sh uos:ci boot preflight badenv
+          fi
+
+      - name: Build the previous release
+        if: env.SCOPE == 'full'
+        run: |
+          docker buildx build --progress=plain --load \
+            --build-arg "UOS_VERSION=$PREVIOUS_VERSION" \
+            --build-arg "UOS_APPS=shipped" \
+            --build-arg "IMAGE_REVISION=ci" \
+            -t uos:previous . > "$RUNNER_TEMP/previous-build.log" 2>&1 || { tail -n 60 "$RUNNER_TEMP/previous-build.log"; exit 1; }
+          docker run --rm --network none --entrypoint /bin/cat uos:previous /build_version
+          df -h /
+
+      - name: Upgrade from the previous release
+        if: env.SCOPE == 'full'
+        run: OLD_IMAGE=uos:previous tests/boot-test.sh uos:ci upgrade
+
+  bad-checksum:
+    name: A wrong checksum fails the build
+    needs: [lint, resolve]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      UOS_VERSION: ${{ needs.resolve.outputs.version }}
+      UOS_URL: ${{ needs.resolve.outputs.url }}
+      UOS_SHA256: ${{ needs.resolve.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build with one digit of the checksum changed
+        run: |
+          first=${UOS_SHA256:0:1}
+          if [ "$first" = "0" ]; then wrong="1${UOS_SHA256:1}"; else wrong="0${UOS_SHA256:1}"; fi
+          status=0
+          docker buildx build --progress=plain --target fetch \
+            --build-arg "UOS_VERSION=$UOS_VERSION" \
+            --build-arg "UOS_URL=$UOS_URL" \
+            --build-arg "UOS_SHA256=$wrong" \
+            . > build.log 2>&1 || status=$?
+          tail -n 30 build.log
+          if [ "$status" -eq 0 ]; then
+            echo "::error::the build succeeded with a wrong checksum"
+            exit 1
+          fi
+          grep -F "expected: $wrong" build.log
+          grep -F "actual:   $UOS_SHA256" build.log
+
+  unpinned:
+    name: A build without arguments finds the same release
+    if: inputs.scope == 'full' && inputs.uos_version == ''
+    needs: [lint, resolve]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      UOS_VERSION: ${{ needs.resolve.outputs.version }}
+      UOS_URL: ${{ needs.resolve.outputs.url }}
+      UOS_SHA256: ${{ needs.resolve.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the fetch stage with no build arguments
+        run: |
+          docker buildx build --progress=plain --load --target fetch -t uos-fetch:ci .
+          docker run --rm --network none uos-fetch:ci cat /work/release.env | tee release.env
+          grep -Fx "UOS_VERSION=$UOS_VERSION" release.env
+          grep -Fx "UOS_URL=$UOS_URL" release.env
+          grep -Fx "UOS_SHA256=$UOS_SHA256" release.env

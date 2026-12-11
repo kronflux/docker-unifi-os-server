@@ -1,0 +1,146 @@
+name: upstream-check
+
+# Once a day, asks Ubiquiti's firmware API for the latest UniFi OS Server
+# release and publishes an image for it when the registry does not have it.
+# When the registry has it, asks the published image whether Ubiquiti has
+# released an update for an application in it, such as Network, and publishes
+# a new build when so. When publishing fails, one issue is opened and the
+# release is not tried again until the issue is closed.
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      assume_published:
+        description: "Test only: treat this version (X.Y.Z) as the published one"
+        type: string
+        default: ""
+      force_fail:
+        description: "Test only: make the release fail its recorded-facts comparison"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-check
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/kronflux/unifi-os-server
+
+jobs:
+  check:
+    name: Compare the latest release with the registry
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+      issues: read
+    outputs:
+      latest: ${{ steps.compare.outputs.latest }}
+      release: ${{ steps.compare.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log in to the registry
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Compare
+        id: compare
+        env:
+          ASSUME_PUBLISHED: ${{ inputs.assume_published }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          latest=$(build/resolve-release --latest --get UOS_VERSION)
+          if [ -n "$ASSUME_PUBLISHED" ]; then
+            published=$ASSUME_PUBLISHED
+          else
+            # No "latest" tag yet means nothing is published.
+            published=$(docker buildx imagetools inspect "$IMAGE:latest" \
+              --format '{{ index .Image.Config.Labels "io.github.kronflux.uos.version" }}' 2>/dev/null || true)
+          fi
+          result=$(build/compare-versions "$latest" "$published")
+          echo "latest release: $latest; published: ${published:-none}; the latest is $result"
+
+          wanted=false
+          if [ "$result" = "newer" ]; then
+            wanted=true
+          elif [ "$result" = "equal" ] && [ -z "$ASSUME_PUBLISHED" ]; then
+            pending=$(docker run --rm --entrypoint /usr/local/lib/uos/app-updates "$IMAGE:latest" list)
+            if [ -n "$pending" ]; then
+              echo "application updates are pending for the published image:"
+              echo "$pending"
+              wanted=true
+            else
+              echo "no application update is pending for the published image"
+            fi
+          fi
+
+          release=false
+          if [ "$wanted" = "true" ]; then
+            title="UniFi OS Server $latest needs attention"
+            open=$(gh issue list --state open --search "\"$title\" in:title" --json title --jq "[.[] | select(.title == \"$title\")] | length")
+            if [ "$open" -gt 0 ]; then
+              echo "::notice::an open issue says $latest needs attention; it is not tried again until that issue is closed"
+            else
+              release=true
+            fi
+          fi
+          {
+            echo "latest=$latest"
+            echo "release=$release"
+          } >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Publish the new release
+    needs: check
+    if: needs.check.outputs.release == 'true'
+    uses: ./.github/workflows/release.yml
+    permissions:
+      contents: write
+      packages: write
+    with:
+      uos_version: ${{ needs.check.outputs.latest }}
+      force_fail: ${{ inputs.force_fail || false }}
+
+  report:
+    name: Report a failed release
+    needs: [check, release]
+    if: always() && needs.check.outputs.release == 'true' && needs.release.result != 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          LATEST: ${{ needs.check.outputs.latest }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="UniFi OS Server $LATEST needs attention"
+          {
+            echo "The image for UniFi OS Server $LATEST could not be built, tested and published automatically."
+            echo
+            echo "Run: $RUN_URL"
+            echo
+            echo "The tags latest and X.Y still point at the previous release. The run shows how far this one got; an image tagged X.Y.Z-rN may already be in the registry if the failure came after the push."
+            echo
+            echo "This release is not tried again while this issue is open. When the cause is fixed, close the issue; the next daily check then tries again and finishes what is missing."
+          } > body.md
+          number=$(gh issue list --state open --search "\"$title\" in:title" --json number,title --jq "[.[] | select(.title == \"$title\")][0].number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body-file body.md
+          else
+            gh label create upstream-release --description "A UniFi OS Server release that could not be published automatically" --color d93f0b 2>/dev/null || true
+            gh issue create --title "$title" --body-file body.md --label upstream-release
+          fi
