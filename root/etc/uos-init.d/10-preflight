@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Validates the environment variables and the runtime conditions before
+# anything is written. Every problem is reported on its own line, with the
+# flag or variable that fixes it.
+
+set -euo pipefail
+
+# shellcheck source=root/usr/local/lib/uos/log.sh
+. /usr/local/lib/uos/log.sh
+# shellcheck source=root/usr/local/lib/uos/validate.sh
+. /usr/local/lib/uos/validate.sh
+# shellcheck source=root/usr/local/lib/uos/properties.sh
+. /usr/local/lib/uos/properties.sh
+
+problems=0
+problem() {
+    printf '[uos-init] %s: error: %s\n' "$UOS_INIT_NAME" "$*" >&2
+    problems=$((problems + 1))
+}
+
+# mount_field <mount point> <field>: the filesystem type or the mount options
+# of the mount at exactly that path, from /proc/self/mountinfo.
+mount_field() {
+    awk -v point="$1" -v field="$2" '
+        $5 == point {
+            for (i = 7; i <= NF; i++) if ($i == "-") break
+            type = $(i + 1)
+            options = $6
+        }
+        END { if (field == "type") print type; else print options }
+    ' /proc/self/mountinfo
+}
+
+# has_capability <bit>: the bit is set in the bounding and effective sets.
+has_capability() {
+    local set value
+    for set in CapBnd CapEff; do
+        value="$(sed -n "s/^$set:[[:space:]]*//p" /proc/self/status)"
+        (((16#$value >> $1) & 1)) || return 1
+    done
+}
+
+# --- environment ------------------------------------------------------------
+
+if [ -n "${TZ:-}" ] && ! valid_tz "$TZ" /usr/share/zoneinfo; then
+    problem "TZ does not name a time zone; use a name such as UTC or America/Toronto"
+fi
+if [ -n "${UOS_SYSTEM_IP:-}" ] && ! valid_host "$UOS_SYSTEM_IP"; then
+    problem "UOS_SYSTEM_IP must be an IPv4 address, an IPv6 address or a host name"
+fi
+if [ -n "${UOS_UUID:-}" ] && ! valid_uuid_v5 "$UOS_UUID"; then
+    problem "UOS_UUID must be a UUID whose version digit is 5, such as xxxxxxxx-xxxx-5xxx-xxxx-xxxxxxxxxxxx"
+fi
+if ! valid_bool "${UOS_LOG_JOURNAL:-true}"; then
+    problem "UOS_LOG_JOURNAL must be true or false"
+fi
+
+if [ -n "${POSTGRES_HOST:-}" ]; then
+    valid_host "$POSTGRES_HOST" || problem "POSTGRES_HOST must be an IPv4 address, an IPv6 address or a host name"
+    valid_port "${POSTGRES_PORT:-5432}" || problem "POSTGRES_PORT must be a number from 1 to 65535"
+    valid_dbname "${POSTGRES_DBNAME:-unifi-network}" || problem "POSTGRES_DBNAME may hold letters, digits, _ and -, at most 63 characters"
+    if [ -z "${POSTGRES_USER:-}" ]; then
+        problem "POSTGRES_USER is required with POSTGRES_HOST"
+    elif ! valid_plain "$POSTGRES_USER"; then
+        problem "POSTGRES_USER must not hold control characters"
+    fi
+    if [ -n "${POSTGRES_PASS:-}" ] && [ -n "${FILE__POSTGRES_PASS:-}" ]; then
+        problem "set POSTGRES_PASS or FILE__POSTGRES_PASS, not both"
+    elif [ -z "${POSTGRES_PASS:-}" ] && [ -z "${FILE__POSTGRES_PASS:-}" ]; then
+        problem "POSTGRES_HOST needs a password in POSTGRES_PASS or FILE__POSTGRES_PASS"
+    elif ! password="$(read_secret POSTGRES_PASS && printf 'x')"; then
+        problem "the file named by FILE__POSTGRES_PASS cannot be read"
+    elif [ "$password" = 'x' ]; then
+        problem "the file named by FILE__POSTGRES_PASS is empty"
+    elif ! valid_plain "${password%x}"; then
+        problem "the PostgreSQL password must not hold control characters or a line break"
+    fi
+    unset password
+else
+    for name in POSTGRES_PORT POSTGRES_USER POSTGRES_PASS FILE__POSTGRES_PASS POSTGRES_DBNAME; do
+        if [ -n "${!name:-}" ]; then
+            warn "$name is ignored because POSTGRES_HOST is not set"
+        fi
+    done
+fi
+
+# --- runtime ----------------------------------------------------------------
+
+if [ ! -f /sys/fs/cgroup/cgroup.controllers ]; then
+    problem "cgroup v2 is not mounted at /sys/fs/cgroup; this image needs a host with cgroup v2 and the flags --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw"
+elif [ ! -w /sys/fs/cgroup ] || [[ ",$(mount_field /sys/fs/cgroup options)," == *,ro,* ]]; then
+    problem "/sys/fs/cgroup is read-only; add --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw"
+fi
+
+if [ ! -d /config ]; then
+    problem "/config is not a directory; mount a folder there with -v /path/to/appdata:/config"
+elif [ ! -w /config ] || [[ ",$(mount_field /config options)," == *,ro,* ]]; then
+    problem "/config is not writable; mount it without :ro"
+fi
+
+has_capability 12 || problem "the NET_ADMIN capability is missing; add --cap-add NET_ADMIN"
+has_capability 13 || problem "the NET_RAW capability is missing; add --cap-add NET_RAW"
+
+for path in /run /tmp; do
+    if [ "$(mount_field "$path" type)" != 'tmpfs' ]; then
+        problem "$path is not a tmpfs; add --tmpfs $path:exec"
+    elif [[ ",$(mount_field "$path" options)," == *,noexec,* ]]; then
+        problem "$path is mounted noexec; use --tmpfs $path:exec"
+    fi
+done
+
+if [ "$problems" -gt 0 ]; then
+    exit 1
+fi
+log "environment and runtime checks passed"

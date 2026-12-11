@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Container entrypoint. Checks the runtime, prepares the installation with the
+# scripts in /etc/uos-init.d and then hands over to the vendor entrypoint,
+# which starts systemd.
+
+set -euo pipefail
+
+readonly INIT_DIR=/etc/uos-init.d
+readonly LOCK_FILE=/config/.uos.lock
+readonly VENDOR_ENTRYPOINT=/root/uos-entrypoint.sh
+readonly LOCK_HELD_STATUS=99
+
+say() {
+    printf '[uos-init] %s\n' "$*"
+}
+
+fail() {
+    printf '[uos-init] error: %s\n' "$*" >&2
+    exit 1
+}
+
+# run_init <script>: runs one init script and stops the start when it fails.
+run_init() {
+    local script="$1" name status=0
+    name="$(basename "$script")"
+    UOS_INIT_NAME="$name" "$script" || status=$?
+    if [ "$status" -ne 0 ]; then
+        printf '[uos-init] %s failed with status %s\n' "$name" "$status" >&2
+        exit "$status"
+    fi
+}
+
+# Holds an advisory lock on the configuration folder for as long as the
+# container runs, so a second container cannot use the same folder.
+take_lock() {
+    local status=0
+    exec 9>>"$LOCK_FILE"
+    flock -n -E "$LOCK_HELD_STATUS" 9 || status=$?
+    if [ "$status" -eq "$LOCK_HELD_STATUS" ]; then
+        fail "/config is in use by another running container; one appdata folder serves one container"
+    elif [ "$status" -ne 0 ]; then
+        say "warning: the filesystem under /config does not support locks; nothing stops a second container from using it"
+        exec 9>&-
+        return 0
+    fi
+    # systemd closes inherited descriptors, so a small process keeps this one.
+    sleep infinity &
+    exec 9>&-
+}
+
+# Copies the systemd journal to the container's output, so that "docker logs"
+# shows what the services print. systemd itself does not write there, and it
+# does not exist yet, so a small process waits for the journal and follows it.
+forward_journal() {
+    (
+        until [ -d /run/log/journal ] && journalctl --boot --lines=0 >/dev/null 2>&1; do
+            sleep 1
+        done
+        # The first run prints the journal from the start of the boot. If
+        # journalctl ever exits, later runs continue with new lines only,
+        # instead of printing everything again.
+        from=(--no-tail)
+        while :; do
+            journalctl --boot --follow "${from[@]}" --output=short-iso 2>/dev/null || true
+            from=(--lines=0)
+            sleep 2
+        done
+    ) 9>&- &
+}
+
+scripts=()
+for script in "$INIT_DIR"/*; do
+    if [ -f "$script" ] && [ -x "$script" ]; then
+        scripts+=("$script")
+    fi
+done
+
+# The preflight script validates everything before anything is written; the
+# lock is the first write.
+for script in "${scripts[@]}"; do
+    case "$(basename "$script")" in
+        1[0-9]-*) run_init "$script" ;;
+    esac
+done
+take_lock
+for script in "${scripts[@]}"; do
+    case "$(basename "$script")" in
+        1[0-9]-*) ;;
+        *) run_init "$script" ;;
+    esac
+done
+
+version="$(sed -n 's/^UOS_VERSION=//p' /build_version 2>/dev/null | head -n 1)"
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "/build_version holds no usable version"
+uuid="$(head -n 1 /data/uos_uuid 2>/dev/null | tr -d '[:space:]')"
+[ -n "$uuid" ] || fail "/data/uos_uuid is missing or empty"
+# The vendor entrypoint writes the files UniFi OS reads its identity from and
+# then starts systemd. Without it the system would start half-configured.
+[ -f "$VENDOR_ENTRYPOINT" ] || fail "$VENDOR_ENTRYPOINT is missing from the image"
+
+if [ "${UOS_LOG_JOURNAL:-true}" = 'true' ]; then
+    forward_journal
+    say "the systemd journal is copied to the container log"
+else
+    say "the systemd journal is not copied to the container log (UOS_LOG_JOURNAL=false)"
+fi
+
+revision="$(sed -n 's/^IMAGE_REVISION=//p' /build_version 2>/dev/null | head -n 1)"
+say "starting UniFi OS Server $version (image revision ${revision:-unknown})"
+
+# The vendor entrypoint reads these five values. Nothing else from the
+# container's environment reaches systemd, so secrets stay out of it.
+vendor_env=(
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    "container=docker"
+    "UOS_UUID=$uuid"
+    "FIRMWARE_PLATFORM=linux-x64"
+    "PRODUCT_NAME=UniFi OS Server"
+    "APP_MODEL=UOSSERVER"
+    "APP_VERSION=$version"
+)
+exec env -i "${vendor_env[@]}" /bin/bash "$VENDOR_ENTRYPOINT"
