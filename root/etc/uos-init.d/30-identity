@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Gives the installation its own identity on first start and keeps it: the
+# instance UUID, the machine id and the default TLS key. None of them is
+# shipped in the image, and none of them is ever printed.
+
+set -euo pipefail
+
+# shellcheck source=root/usr/local/lib/uos/log.sh
+. /usr/local/lib/uos/log.sh
+# shellcheck source=root/usr/local/lib/uos/validate.sh
+. /usr/local/lib/uos/validate.sh
+
+readonly UUID_FILE=/data/uos_uuid
+readonly IDENTITY_DIR=/config/identity
+readonly MACHINE_ID=/etc/machine-id
+readonly DBUS_MACHINE_ID=/var/lib/dbus/machine-id
+readonly TLS_KEY=/etc/ssl/private/ssl-cert-snakeoil.key
+readonly TLS_CERT=/etc/ssl/certs/ssl-cert-snakeoil.pem
+
+# --- instance UUID ----------------------------------------------------------
+
+# UniFi OS expects the version digit to be 5. The value identifies the
+# installation to Ubiquiti's cloud.
+if [ -s "$UUID_FILE" ]; then
+    if [ -n "${UOS_UUID:-}" ]; then
+        log "UOS_UUID is ignored because $UUID_FILE already exists"
+    fi
+    if ! valid_uuid_v5 "$(head -n 1 "$UUID_FILE" | tr -d '[:space:]')"; then
+        warn "$UUID_FILE does not hold a UUID with version digit 5; it is left as it is"
+    fi
+    log "using the instance UUID in $UUID_FILE"
+else
+    if [ -n "${UOS_UUID:-}" ]; then
+        uuid="${UOS_UUID,,}"
+        log "writing the instance UUID from UOS_UUID to $UUID_FILE"
+    else
+        uuid="$(cat /proc/sys/kernel/random/uuid)"
+        uuid="${uuid:0:14}5${uuid:15}"
+        log "generated a new instance UUID in $UUID_FILE"
+    fi
+    mkdir -p "$(dirname "$UUID_FILE")"
+    (umask 022 && printf '%s\n' "$uuid" >"$UUID_FILE")
+fi
+
+# --- machine id and TLS key -------------------------------------------------
+
+if [ -L "$IDENTITY_DIR" ] || { [ -e "$IDENTITY_DIR" ] && [ ! -d "$IDENTITY_DIR" ]; }; then
+    die "$IDENTITY_DIR must be a real directory inside /config"
+fi
+if [ ! -d "$IDENTITY_DIR" ]; then
+    mkdir -m 0700 "$IDENTITY_DIR"
+fi
+chown 0:0 "$IDENTITY_DIR"
+chmod 0700 "$IDENTITY_DIR"
+
+# The machine id is written before systemd starts. systemd treats an empty one
+# as a first boot and would then reset which units are enabled.
+if ! [[ "$(head -n 1 "$IDENTITY_DIR/machine-id" 2>/dev/null)" =~ ^[0-9a-f]{32}$ ]]; then
+    (umask 077 && tr -d '-' </proc/sys/kernel/random/uuid >"$IDENTITY_DIR/machine-id")
+    log "generated a machine id for this installation"
+fi
+install -m 0444 -o 0 -g 0 "$IDENTITY_DIR/machine-id" "$MACHINE_ID"
+# D-Bus keeps its own copy in this image.
+if [ -e "$DBUS_MACHINE_ID" ] && [ ! -L "$DBUS_MACHINE_ID" ]; then
+    install -m 0644 -o 0 -g 0 "$IDENTITY_DIR/machine-id" "$DBUS_MACHINE_ID"
+fi
+
+# Debian's default certificate, which services fall back to. The image ships
+# neither the key nor the certificate.
+if [ ! -s "$IDENTITY_DIR/tls.key" ] || [ ! -s "$IDENTITY_DIR/tls.pem" ]; then
+    rm -f "$IDENTITY_DIR/tls.key" "$IDENTITY_DIR/tls.pem"
+    if ! (umask 077 && openssl req -new -x509 -nodes -newkey rsa:2048 -days 3650 \
+        -subj '/CN=unifi-os-server' \
+        -keyout "$IDENTITY_DIR/tls.key" -out "$IDENTITY_DIR/tls.pem" >/dev/null 2>&1); then
+        die "generating the default TLS key failed"
+    fi
+    log "generated a default TLS key for this installation"
+fi
+tls_group="$(getent group ssl-cert | cut -d: -f3 || true)"
+mkdir -p "$(dirname "$TLS_KEY")" "$(dirname "$TLS_CERT")"
+install -m 0640 -o 0 -g "${tls_group:-0}" "$IDENTITY_DIR/tls.key" "$TLS_KEY"
+install -m 0644 -o 0 -g 0 "$IDENTITY_DIR/tls.pem" "$TLS_CERT"

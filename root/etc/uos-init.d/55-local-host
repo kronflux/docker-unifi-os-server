@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# UniFi OS asks its discovery helper for the network interfaces and for device
+# scans under the name host.docker.internal. Ubiquiti's launcher shares the
+# loopback interface with its container, so there the name means this machine.
+# The helper listens on 127.0.0.1 inside this container; without the mapping
+# every request fails or waits for a DNS timeout.
+
+set -euo pipefail
+
+# shellcheck source=root/usr/local/lib/uos/log.sh
+. /usr/local/lib/uos/log.sh
+
+readonly HOSTS=/etc/hosts
+readonly NAME=host.docker.internal
+
+# Prints the address of the first line of the hosts file that carries the name.
+mapped_address() {
+    awk -v name="$NAME" '
+        { sub(/#.*/, "") }
+        { for (i = 2; i <= NF; i++) if ($i == name) { print $1; exit } }
+    ' "$HOSTS"
+}
+
+address="$(mapped_address)"
+if [ -n "$address" ]; then
+    case "$address" in
+        127.*) log "$NAME already points to $address" ;;
+        *) warn "$NAME points to $address (set with --add-host); the discovery helper inside UniFi OS is only reached at 127.0.0.1" ;;
+    esac
+    exit 0
+fi
+printf '127.0.0.1\t%s\n' "$NAME" >>"$HOSTS" || die "cannot add $NAME to $HOSTS"
+log "$NAME points to 127.0.0.1, where the discovery helper of UniFi OS listens"

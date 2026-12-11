@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Sets the address that devices use to reach this server (the inform host).
+
+set -euo pipefail
+
+# shellcheck source=root/usr/local/lib/uos/log.sh
+. /usr/local/lib/uos/log.sh
+# shellcheck source=root/usr/local/lib/uos/properties.sh
+. /usr/local/lib/uos/properties.sh
+# shellcheck source=root/usr/local/lib/uos/network.sh
+. /usr/local/lib/uos/network.sh
+
+data_dir="$(network_data_dir)" || die "/usr/lib/unifi/data is not a link to an absolute path; the image does not say where the Network application keeps its data"
+readonly PROPERTIES="$data_dir/system.properties"
+
+if [ -z "${UOS_SYSTEM_IP:-}" ]; then
+    warn "UOS_SYSTEM_IP is not set; devices on other hosts cannot be adopted until it holds this host's address"
+    exit 0
+fi
+
+# The Network application creates the file on its first start; until then it
+# is created here, owned by the user the application runs as.
+if [ ! -e "$PROPERTIES" ]; then
+    owner="$(getent passwd unifi | cut -d: -f3,4)"
+    [ -n "$owner" ] || die "the image has no user named unifi"
+    prop_create "$PROPERTIES" "${owner%:*}" "${owner#*:}" || die "cannot create $PROPERTIES"
+fi
+prop_set "$PROPERTIES" system_ip "$UOS_SYSTEM_IP" || die "cannot write system_ip to $PROPERTIES"
+log "devices are told to reach this server at $UOS_SYSTEM_IP"

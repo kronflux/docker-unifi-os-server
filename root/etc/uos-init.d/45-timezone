@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Sets the system time zone from TZ, so that every service sees it. Without
+# TZ the zone is left alone: UniFi OS then chooses one itself.
+
+set -euo pipefail
+
+# shellcheck source=root/usr/local/lib/uos/log.sh
+. /usr/local/lib/uos/log.sh
+
+if [ -z "${TZ:-}" ]; then
+    log "TZ is not set; the time zone is left to UniFi OS"
+    exit 0
+fi
+ln -sfn "/usr/share/zoneinfo/$TZ" /etc/localtime
+printf '%s\n' "$TZ" >/etc/timezone
+log "time zone is $TZ"
