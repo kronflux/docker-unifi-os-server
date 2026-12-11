@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# The applications UniFi OS updates by itself, such as Network: lists the
+# updates Ubiquiti has released for them, or installs those updates.
+#
+# Usage: app-updates list
+#        app-updates install
+#
+# list prints one line per pending update: package, installed version and
+# available version. install is for the image build: it installs every
+# pending update with UniFi OS's own tool and fails when one is left.
+#
+# Outside a started container UniFi OS's tool does not know which release it
+# belongs to; UOS_VERSION, or /build_version, says so.
+
+set -euo pipefail
+
+# shellcheck source=root/usr/local/lib/uos/log.sh
+. "${UOS_LIB_DIR:-/usr/local/lib/uos}/log.sh"
+
+readonly CHANNEL=release
+# Ubiquiti's list of the packages it keeps up to date.
+readonly TRACKED="${UOS_TRACKED_PACKAGES_FILE:-/etc/default/ubnt-dpkg-cache}"
+readonly BUILD_VERSION="${UOS_BUILD_VERSION_FILE:-/build_version}"
+readonly RELEASE_FILES="${UOS_RELEASE_FILES_DIR:-/usr/lib}"
+readonly HOOK_DIR=/etc/dpkg/dpkg.cfg.d
+readonly POLICY=/usr/sbin/policy-rc.d
+# Places the installation leaves files in that do not belong in an image.
+# State a package writes while it is installed is left out as well: an
+# installation that exists already would not get it from the image, so the
+# init scripts create what is needed at every start.
+readonly SCRATCH_DIRS=(/tmp /var/log /var/cache/apt /var/lib/apt/lists /data /srv)
+readonly SCRATCH_STATE=(/persistent)
+
+created_release_files=()
+moved_hooks=''
+made_policy=false
+
+# shellcheck disable=SC2317,SC2329 # called by the EXIT trap
+restore() {
+    local file
+    for file in "${created_release_files[@]}"; do
+        rm -f "$file"
+    done
+    if [ -n "$moved_hooks" ]; then
+        find "$moved_hooks" -mindepth 1 -maxdepth 1 -exec mv -t "$HOOK_DIR" {} +
+        rmdir "$moved_hooks"
+    fi
+    if [ "$made_policy" = true ]; then
+        rm -f "$POLICY"
+    fi
+}
+trap restore EXIT
+
+# tracked_packages: the installed packages among those Ubiquiti keeps up to
+# date, one per line.
+tracked_packages() {
+    local names name
+    [ -r "$TRACKED" ] || die "$TRACKED is missing; the image does not say which packages UniFi OS keeps up to date"
+    # shellcheck disable=SC1090 # a vendor file of plain assignments
+    names="$(. "$TRACKED" && printf '%s' "${DPKG_CACHE_UBNT_PKGS:-}")"
+    [ -n "$names" ] || die "$TRACKED names no packages"
+    for name in $names; do
+        [[ "$name" =~ ^[a-z0-9][a-z0-9+.-]*$ ]] || die "$TRACKED holds an unusable package name"
+        if [ "$(dpkg-query -W -f='${db:Status-Status}' "$name" 2>/dev/null || true)" = installed ]; then
+            printf '%s\n' "$name"
+        fi
+    done
+}
+
+# release_identity: writes the files that tell UniFi OS's tool which release
+# this is, when the container was not started by the entrypoint. They are
+# removed again on exit.
+release_identity() {
+    local version
+    [ ! -e "$RELEASE_FILES/version" ] || return 0
+    version="${UOS_VERSION:-}"
+    if [ -z "$version" ] && [ -r "$BUILD_VERSION" ]; then
+        version="$(sed -n 's/^UOS_VERSION=//p' "$BUILD_VERSION")"
+    fi
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "the UniFi OS Server release is not known; set UOS_VERSION to X.Y.Z"
+    created_release_files=("$RELEASE_FILES/platform" "$RELEASE_FILES/product_name" "$RELEASE_FILES/app_model" "$RELEASE_FILES/version")
+    printf 'linux-x64\n' >"$RELEASE_FILES/platform"
+    printf 'UniFi OS Server\n' >"$RELEASE_FILES/product_name"
+    printf 'UOSSERVER\n' >"$RELEASE_FILES/app_model"
+    printf 'UOSSERVER.0000000.v%s.0000000.000000.0000\n' "$version" >"$RELEASE_FILES/version"
+}
+
+# pending: one line per package with a newer release: name, installed version,
+# available version.
+pending() {
+    local names name installed answer available
+    names="$(tracked_packages)"
+    while read -r name; do
+        [ -n "$name" ] || continue
+        installed="$(dpkg-query -W -f='${Version}' "$name")"
+        answer="$(uos runnable latest-versions --current-version "$installed" "$name")" \
+            || die "UniFi OS's tool could not look up the releases of $name"
+        available="$(jq -r --arg channel "$CHANNEL" '.[$channel].version // empty' <<<"$answer")" \
+            || die "the answer about $name is not JSON"
+        [ -n "$available" ] || continue
+        [[ "$available" =~ ^[0-9A-Za-z.+~:-]+$ ]] || die "the available version of $name is not a version number"
+        printf '%s %s %s\n' "$name" "$installed" "$available"
+    done <<<"$names"
+}
+
+list() {
+    release_identity
+    pending
+}
+
+install() {
+    local todo name installed available before scratch dir now left
+    [ ! -d /run/systemd/system ] || die "install is for the image build; in a running system UniFi OS installs its updates itself"
+    release_identity
+
+    # Ubiquiti's dpkg hooks write to the journal and keep a copy of each
+    # package in /persistent. Neither exists while the image is built.
+    moved_hooks="$(mktemp -d)"
+    find "$HOOK_DIR" -maxdepth 1 -type f -name '*ubnt-dpkg-*' -exec mv -t "$moved_hooks" {} +
+    # No service is started by a package.
+    if [ ! -e "$POLICY" ]; then
+        printf '#!/bin/sh\nexit 101\n' >"$POLICY"
+        chmod 0755 "$POLICY"
+        made_policy=true
+    fi
+
+    before="$(mktemp)"
+    find "${SCRATCH_DIRS[@]}" -mindepth 1 2>/dev/null | LC_ALL=C sort >"$before"
+    scratch=()
+    for dir in "${SCRATCH_STATE[@]}"; do
+        [ -e "$dir" ] || scratch+=("$dir")
+    done
+
+    todo="$(pending)"
+    while read -r name installed available; do
+        [ -n "$name" ] || continue
+        log "updating $name from $installed to $available"
+        SKIP_DPKG_CACHE=yes DEBIAN_FRONTEND=noninteractive \
+            uos runnable install --max-release-channel "$CHANNEL" --version "$available" "$name" \
+            || die "UniFi OS's tool could not install $name $available"
+        now="$(dpkg-query -W -f='${Version}' "$name")"
+        [ "$now" = "$available" ] || die "$name is at $now after the installation of $available"
+    done <<<"$todo"
+
+    [ -z "$(dpkg --audit)" ] || die "a package is left half installed: $(dpkg --audit | head -n 5)"
+    left="$(pending)"
+    [ -z "$left" ] || die "updates are still pending after the installation: $left"
+
+    # Downloads, logs, locks and state of the installation.
+    for dir in "${scratch[@]}"; do
+        rm -rf "$dir"
+    done
+    find "${SCRATCH_DIRS[@]}" -mindepth 1 2>/dev/null | LC_ALL=C sort | comm -13 "$before" - | while read -r dir; do
+        rm -rf "$dir"
+    done
+    rm -f "$before"
+    log "the applications are at their newest release"
+}
+
+case "${1:-}" in
+    list) list ;;
+    install) install ;;
+    *)
+        sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' >&2
+        exit 2
+        ;;
+esac
